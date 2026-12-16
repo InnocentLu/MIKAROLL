@@ -1,0 +1,122 @@
+import AppKit
+import Combine
+import SwiftUI
+
+@MainActor
+final class RowOptionsVisibility: ObservableObject {
+    enum Region { case button, panel }
+
+    @Published var presented = false {
+        didSet {
+            pendingClose?.cancel()
+            if !presented && hovered == .panel { hovered = nil }
+        }
+    }
+    @Published private(set) var hovered: Region?
+    private var pendingClose: Task<Void, Never>?
+
+    // Allow crossing the popover arrow in either direction. Keyboard activation
+    // does not start the timer until the pointer has entered and left.
+    func hover(_ region: Region, inside: Bool) {
+        // Enter and exit may arrive out of order across two native windows.
+        guard inside || hovered == region else { return }
+        hovered = inside ? region : nil
+        pendingClose?.cancel()
+        guard presented, !inside else { return }
+        pendingClose = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            self?.presented = false
+        }
+    }
+}
+
+struct RowOptionsButton: View {
+    @ObservedObject var model: WorkbenchModel
+    let id: String
+    @StateObject private var visibility = RowOptionsVisibility()
+
+    var body: some View {
+        Button { visibility.presented.toggle() } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.tint)
+                .frame(width: 36, height: 28)
+                .background(.tint.opacity(visibility.presented || visibility.hovered == .button ? 0.10 : 0),
+                            in: Capsule())
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("文件选项")
+        .onHover { visibility.hover(.button, inside: $0) }
+        .popover(isPresented: $visibility.presented) {
+            RowOptionsPanel(model: model, id: id) { visibility.presented = false }
+                .onHover { visibility.hover(.panel, inside: $0) }
+                .onExitCommand { visibility.presented = false }
+        }
+        .onChange(of: model.busy) { if model.busy { visibility.presented = false } }
+        .onDisappear { visibility.presented = false }
+    }
+}
+
+private struct RowOptionsPanel: View {
+    @ObservedObject var model: WorkbenchModel
+    let id: String
+    let close: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let item = model.items.first(where: { $0.id == id }) {
+                if item.target == ".pdf" {
+                    option("添加可点击目录", item.source.contentsReason, item.contents) {
+                        model.edit(id, contents: $0)
+                    }
+                    option("显示底部页码", item.source.pageNumbersReason, item.pageNumbers) {
+                        model.edit(id, pages: $0)
+                    }
+                    Divider()
+                }
+                if let output = item.output {
+                    Button {
+                        close()
+                        NSWorkspace.shared.activateFileViewerSelecting([output])
+                    } label: {
+                        Label("在访达中显示结果", systemImage: "folder")
+                            .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                }
+                Button(role: .destructive) {
+                    close()
+                    model.remove(id)
+                } label: {
+                    Label("移除", systemImage: "trash")
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .tint(model.theme.accent(scheme))
+        .frame(width: 184)
+        .padding(12)
+        .contentShape(Rectangle())
+    }
+
+    private func option(_ title: String, _ reason: String, _ checked: Bool,
+                        change: @escaping (Bool) -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Toggle(isOn: Binding(get: { checked }, set: change)) {
+                Text(title).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .toggleStyle(.checkbox)
+            .frame(minHeight: 26)
+            .disabled(!reason.isEmpty)
+            if !reason.isEmpty {
+                Text(reason).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}

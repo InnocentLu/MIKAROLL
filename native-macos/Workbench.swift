@@ -177,40 +177,10 @@ struct Workbench: View {
             .labelsHidden()
             .accessibilityLabel("目标格式")
             .frame(width: 104)
-            Menu {
-                if item.target == ".pdf" {
-                    pdfToggle("添加可点击目录", reason: item.source.contentsReason, checked: item.contents) {
-                        model.edit(item.id, contents: $0)
-                    }
-                    pdfToggle("显示底部页码", reason: item.source.pageNumbersReason, checked: item.pageNumbers) {
-                        model.edit(item.id, pages: $0)
-                    }
-                    Divider()
-                }
-                if let output = item.output {
-                    Button("在访达中显示结果") { NSWorkspace.shared.activateFileViewerSelecting([output]) }
-                }
-                Button("移除", role: .destructive) {
-                    model.remove(item.id)
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .accessibilityLabel("文件选项")
+            RowOptionsButton(model: model, id: item.id)
         }
         .disabled(model.busy)
         .frame(minHeight: 56)
-    }
-
-    @ViewBuilder
-    private func pdfToggle(_ title: String, reason: String, checked: Bool, action: @escaping (Bool) -> Void) -> some View {
-        if reason.isEmpty {
-            Toggle(title, isOn: Binding(get: { checked }, set: action))
-        } else {
-            Button("\(title) · \(reason)") {}.disabled(true)
-        }
     }
 }
 

@@ -1,118 +1,102 @@
 import os
-import subprocess
+from pathlib import Path
 import tempfile
-import sys
-import shutil
-import traceback
+from shutil import copyfile
 
-try:
-    # Add engines to sys.path if not there
-    engines_dir = os.path.dirname(os.path.abspath(__file__))
-    if engines_dir not in sys.path:
-        sys.path.insert(0, engines_dir)
-    from qmc_decrypt import decrypt_qmc_file
-    HAS_QMC_DECRYPT = True
-except ImportError:
-    HAS_QMC_DECRYPT = False
+from engines.formats import AUDIO_TARGETS, QMC_INPUTS
+from engines.settings import VideoSettings
+from utils.helpers import check_cancelled, find_tool, require_command_success, run_command
 
 
-def convert_audio_video(input_path, output_path):
-    """
-    Converts audio and extracts audio from video using FFmpeg.
-    Intercepts and decrypts QQ Music encrypted files first.
-    """
-    temp_file_path = None
-    
-    # 清理路径可能带有的多余引号，并转为绝对路径以防万一
-    input_path = os.path.abspath(str(input_path).strip('"\''))
-    output_path = os.path.abspath(str(output_path).strip('"\''))
-    
-    # 前置检查 FFmpeg 环境
-    ffmpeg_cmd = "ffmpeg"
-    local_ffmpeg = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'bin', 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')
-    if os.path.exists(local_ffmpeg):
-        ffmpeg_cmd = local_ffmpeg
-    elif shutil.which("ffmpeg"):
-        ffmpeg_cmd = "ffmpeg"
-    elif os.path.exists("/opt/homebrew/bin/ffmpeg"):
-        ffmpeg_cmd = "/opt/homebrew/bin/ffmpeg"
-    elif os.path.exists("/usr/local/bin/ffmpeg"):
-        ffmpeg_cmd = "/usr/local/bin/ffmpeg"
-    else:
-        return False, "系统未安装 FFmpeg，请先安装配置，或将其放置在 bin 目录下。"
+_AUDIO_OPTIONS = {
+    ".mp3": ["-c:a", "libmp3lame", "-q:a", "2"],
+    ".wav": ["-c:a", "pcm_s16le"],
+    ".flac": ["-c:a", "flac"],
+    ".aac": ["-c:a", "aac", "-b:a", "192k", "-f", "adts"],
+    ".m4a": ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"],
+    ".ogg": ["-c:a", "libvorbis", "-q:a", "5"],
+    ".opus": ["-c:a", "libopus", "-b:a", "128k"],
+}
 
-    if not os.path.exists(input_path):
-        return False, f"找不到输入文件: {input_path}"
 
+def _ffmpeg_options(target, settings, subtitle_file):
+    if target in AUDIO_TARGETS:
+        return ["-map", "0:a:0", "-vn", *_AUDIO_OPTIONS[target]]
+
+    video = ["-map", "0:V:0"]
+    if target == ".gif":
+        width = settings.max_width or 640
+        palette = f"fps=12,scale=w='min({width},iw)':h=-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse"
+        return [*video, "-an", "-filter_complex_threads", "1", "-vf", palette, "-loop", "0"]
+
+    filters = []
+    if settings.max_width:
+        filters.append(f"scale=w='min({settings.max_width},iw)':h=-2")
+    if subtitle_file:
+        filters.append(f"subtitles={subtitle_file}")
+    filters.append("pad=ceil(iw/2)*2:ceil(ih/2)*2")
+    video += ["-map", "0:a:0?", "-vf", ",".join(filters), "-pix_fmt", "yuv420p"]
+    if target == ".webm":
+        return [*video, "-c:v", "libvpx-vp9", "-crf", str(31 if settings.crf is None else settings.crf), "-b:v", "0", "-c:a", "libopus"]
+    if target == ".avi":
+        return [*video, "-c:v", "mpeg4", "-q:v", "4", "-c:a", "libmp3lame"]
+    video += ["-c:v", "libx264", "-preset", "medium", "-crf", str(23 if settings.crf is None else settings.crf), "-c:a", "aac", "-b:a", "192k"]
+    if target in {".mp4", ".mov"}:
+        video += ["-movflags", "+faststart"]
+    return video
+
+
+def convert_audio_video(input_path, output_path, stop_event=None, *, source_type=None, settings=None):
+    """Convert the first applicable media streams with explicit container-compatible codecs."""
     try:
-        _, out_target_ext = os.path.splitext(output_path)
-        out_target_ext = out_target_ext.lower().lstrip('.')
+        input_path = Path(input_path).absolute()
+        output_path = Path(output_path).absolute()
+        target = output_path.suffix.lower()
+        settings = settings or VideoSettings()
+        if not input_path.is_file():
+            raise ValueError("找不到输入文件。")
+        if target not in {*AUDIO_TARGETS, ".mp4", ".mkv", ".mov", ".webm", ".avi", ".flv", ".ts", ".gif"}:
+            raise ValueError(f"不支持输出格式 {target}。")
+        if os.path.normcase(str(input_path)) == os.path.normcase(str(output_path)):
+            raise ValueError("输出路径与源文件相同。")
 
-        # Check if it's a QMC encrypted file
-        _, in_ext = os.path.splitext(input_path)
-        in_ext = in_ext.lower()
-        if in_ext in ['.mflac', '.mflac0', '.mgg', '.mgg0', '.mggl', '.mgg1', '.qmcflac', '.qmcogg', '.qmc0', '.qmc2', '.qmc3', '.qmc4', '.qmc6', '.qmc8']:
-            if not HAS_QMC_DECRYPT:
-                return False, "QQ Music decryption module (qmc_decrypt.py) is missing in engines directory."
-            
-            with open(input_path, 'rb') as f:
-                data = f.read()
-                
-            try:
-                out_bytes, out_ext, logs = decrypt_qmc_file(data, ext_hint=in_ext[1:])
-            except Exception as e:
-                traceback.print_exc()
-                return False, f"DRM 解密失败: {e}"
-                
-            # 优化：如果解密后的无损格式，恰好是用户请求的目标格式，直接输出保存，跳过 FFmpeg 转码！
-            if out_ext.lower() == out_target_ext:
-                with open(output_path, 'wb') as tf:
-                    tf.write(out_bytes)
-                return True, None
+        with tempfile.TemporaryDirectory() as temp:
+            source = source_type or input_path.suffix.lower()
+            if source in QMC_INPUTS:
+                from engines.qmc_decrypt import decrypt_qmc_file
 
-            # Create a temporary decrypted file
-            temp_file_fd, temp_file_path = tempfile.mkstemp(suffix=f'.{out_ext}')
-            with os.fdopen(temp_file_fd, 'wb') as tf:
-                tf.write(out_bytes)
-                
-            input_path = temp_file_path # Override input path for ffmpeg
-            
-        kwargs = {}
-        if os.name == 'nt':
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            kwargs['startupinfo'] = startupinfo
-        
-        # 使用列表传递参数，彻底杜绝空格引发的路径截断问题
-        command = [ffmpeg_cmd, '-y', '-i', input_path]
-        
-        # Determine output format and add specific flags if needed
-        ext = out_target_ext
-        if ext == 'mp3':
-            command.extend(['-q:a', '2'])
-        elif ext == 'gif':
-            # Simple gif conversion, can be optimized with palettes
-            command.extend(['-vf', 'fps=10,scale=320:-1:flags=lanczos'])
-            
-        command.append(output_path)
-        
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
-        _, stderr = process.communicate()
-        
-        if temp_file_path and os.path.exists(temp_file_path):
-            try:
-                os.remove(temp_file_path)
-            except:
-                pass
-                
-        if process.returncode != 0:
-            return False, stderr.decode('utf-8', errors='ignore')
+                check_cancelled(stop_event)
+                try:
+                    data, decrypted, _ = decrypt_qmc_file(
+                        input_path.read_bytes(), ext_hint=source[1:],
+                    )
+                except Exception as error:
+                    raise RuntimeError(f"DRM 解密失败：{error}") from error
+                check_cancelled(stop_event)
+                if f".{decrypted.lower()}" == target:
+                    output_path.write_bytes(data)
+                    return True, None
+                input_path = Path(temp) / f"decrypted.{decrypted}"
+                input_path.write_bytes(data)
+
+            ffmpeg = find_tool("ffmpeg")
+            if ffmpeg is None:
+                raise RuntimeError("找不到 FFmpeg。请安装 FFmpeg，或将可执行文件放入程序的 bin 目录。")
+            seek = ["-ss", str(settings.gif_start)] if target == ".gif" and settings.gif_start is not None else []
+            length = ["-t", str(settings.gif_duration)] if target == ".gif" and settings.gif_duration is not None else []
+            subtitle = None
+            if settings.subtitles and target not in AUDIO_TARGETS + (".gif",):
+                suffix = settings.subtitles.suffix.lower()
+                if suffix not in {".srt", ".ass", ".ssa"}:
+                    raise ValueError("请选择 SRT、ASS 或 SSA 字幕。")
+                subtitle = f"subtitles{suffix}"
+                copyfile(settings.subtitles, Path(temp) / subtitle)
+            result = run_command([
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *seek,
+                "-protocol_whitelist", "file,pipe,crypto,data", "-i", str(input_path), *length,
+                *_ffmpeg_options(target, settings, subtitle), str(output_path),
+            ], stop_event, cwd=temp)
+            require_command_success(result, "FFmpeg")
         return True, None
-    except Exception as e:
-        traceback.print_exc()
-        if temp_file_path and os.path.exists(temp_file_path):
-            try:
-                os.remove(temp_file_path)
-            except:
-                pass
-        return False, f"转换过程中发生未捕获的错误: {str(e)}"
+    except Exception as error:
+        return False, str(error)

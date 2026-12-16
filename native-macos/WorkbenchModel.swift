@@ -1,0 +1,239 @@
+import AppKit
+import Combine
+import Foundation
+
+struct QueueItem: Identifiable {
+    let source: ScanRow
+    var target: String
+    var contents = false
+    var pageNumbers = false
+    var output: URL?
+    var error: String?
+    var id: String { source.id }
+
+    init(source: ScanRow) {
+        self.source = source
+        target = source.target
+    }
+}
+
+struct Reception {
+    let at = Date()
+    let point: CGPoint
+}
+
+enum DragPreviewMode: String, CaseIterable {
+    case window = "窗口内跟随"
+    case system = "系统预览"
+}
+
+@MainActor
+final class WorkbenchModel: ObservableObject {
+    @Published var items: [QueueItem] = []
+    @Published var outputFolder: URL?
+    @Published var scanning = false
+    @Published var running = false
+    @Published var stopping = false
+    @Published var progress = 0
+    @Published var total = 0
+    @Published var notice = ""
+    @Published private(set) var hoverCount = 0
+    @Published var dragPreviewMode: DragPreviewMode = .window
+    @Published var waitingForDrop = false
+    @Published var reception: Reception?
+    @Published var done = false
+    @Published var showingAppearance = false
+    @Published var appearance: WindowMode {
+        didSet {
+            preferences?.set(appearance.rawValue, forKey: "windowMode")
+            NSApp.appearance = appearance.nativeAppearance
+        }
+    }
+    @Published var theme: ThemeColor {
+        didSet { preferences?.set(theme.rawValue, forKey: "themeColor") }
+    }
+    @Published var reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+    let root: URL
+    let engine: EngineBridge
+    var quitPending = false
+    private var generation = 0
+    private var hoverOwner: UUID?
+    private let preferences: UserDefaults?
+
+    var busy: Bool { running || scanning }
+
+    init(root: URL, preferences: UserDefaults? = nil) {
+        self.root = root
+        self.preferences = preferences
+        appearance = WindowMode(rawValue: preferences?.string(forKey: "windowMode") ?? "") ?? .system
+        theme = ThemeColor(rawValue: preferences?.string(forKey: "themeColor") ?? "") ?? .lavender
+        engine = EngineBridge(root: root)
+    }
+
+    func remove(_ id: String) {
+        guard !busy else { return }
+        items.removeAll { $0.id == id }
+        notice = ""
+        if items.isEmpty {
+            done = false
+            reception = nil
+        }
+    }
+
+    func showDragHover(_ count: Int, owner: UUID) {
+        hoverOwner = owner
+        if hoverCount != count { hoverCount = count }
+    }
+
+    func clearDragHover(owner: UUID? = nil) {
+        if let owner, hoverOwner != owner { return }
+        hoverOwner = nil
+        if hoverCount != 0 { hoverCount = 0 }
+    }
+
+    func chooseInput() {
+        guard !busy else { return }
+        let panel = NSOpenPanel()
+        panel.prompt = "导入"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        if let window = NSApp.keyWindow {
+            panel.beginSheetModal(for: window) { [weak self] result in
+                guard result == .OK else { return }
+                Task { await self?.load(panel.urls) }
+            }
+        }
+    }
+
+    func chooseOutput() {
+        guard !busy, let window = NSApp.keyWindow else { return }
+        let panel = NSOpenPanel()
+        panel.prompt = "选择输出位置"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.directoryURL = outputFolder
+        panel.beginSheetModal(for: window) { [weak self] result in
+            if result == .OK { self?.outputFolder = panel.url }
+        }
+    }
+
+    @discardableResult
+    func load(_ urls: [URL], point: CGPoint? = nil) async -> Int {
+        guard !busy, !urls.isEmpty else { return 0 }
+        scanning = true
+        clearDragHover()
+        waitingForDrop = point != nil
+        reception = nil
+        generation += 1
+        defer {
+            scanning = false
+            stopping = false
+            waitingForDrop = false
+            finishQuit()
+        }
+        notice = "正在识别文件…"
+        do {
+            let reply = try await engine.execute(.init(operation: "scan", paths: urls.map(\.path),
+                                                       existing: items.map(\.id)))
+            let rows = reply.rows ?? []
+            items.append(contentsOf: rows.map(QueueItem.init))
+            let added = rows.count
+            let warnings = reply.warnings?.labels ?? []
+            let prefix = point == nil ? "新增 \(added) 项" : "拖入 \(urls.count) 件 · 新增 \(added) 项"
+            notice = ([prefix] + warnings).joined(separator: " · ")
+            if added > 0 {
+                done = false
+                if let point, !reduced {
+                    reception = Reception(point: point)
+                    let round = generation
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .milliseconds(900))
+                        if self?.generation == round { self?.reception = nil }
+                    }
+                }
+            }
+            return added
+        } catch is CancellationError {
+            notice = "导入已停止"
+            return 0
+        } catch {
+            notice = error.localizedDescription
+            return 0
+        }
+    }
+
+    func start() {
+        guard !busy else { return }
+        Task { await runConversion() }
+    }
+
+    func stop() {
+        guard busy else { return }
+        stopping = true
+        engine.cancel()
+    }
+
+    func runConversion() async {
+        guard !busy, !items.isEmpty else { return }
+        let pending = items.indices.filter { items[$0].output == nil }
+        let batch = pending.isEmpty ? Array(items.indices) : pending
+        running = true
+        stopping = false
+        clearDragHover()
+        reception = nil
+        generation += 1
+        done = false
+        progress = 0
+        total = batch.count
+        var successful = 0
+        var failed = 0
+        for index in batch {
+            if stopping { break }
+            let item = items[index]
+            let folder = outputFolder ?? URL(fileURLWithPath: item.source.path).deletingLastPathComponent()
+            notice = "正在转换 \(item.source.name)"
+            items[index].error = nil
+            do {
+                let reply = try await engine.execute(.init(operation: "convert", path: item.source.path,
+                    folder: folder.path, target: item.target,
+                    contents: item.target == ".pdf" && item.contents,
+                    pageNumbers: item.target == ".pdf" && item.pageNumbers))
+                guard let output = reply.output else { throw EngineError(detail: "缺少输出文件位置。") }
+                items[index].output = URL(fileURLWithPath: output)
+                successful += 1
+            } catch is CancellationError {
+                break
+            } catch {
+                items[index].output = nil
+                items[index].error = error.localizedDescription
+                failed += 1
+            }
+            progress += 1
+        }
+        notice = stopping ? "已停止 · 已完成 \(successful) 项" : "已完成 \(successful) 项 · 失败 \(failed) 项"
+        done = successful > 0 && failed == 0 && !stopping
+        running = false
+        stopping = false
+        finishQuit()
+    }
+
+    func edit(_ id: String, target: String? = nil, contents: Bool? = nil, pages: Bool? = nil) {
+        guard !busy, let i = items.firstIndex(where: { $0.id == id }) else { return }
+        if let target { items[i].target = target }
+        if let contents { items[i].contents = contents }
+        if let pages { items[i].pageNumbers = pages }
+        items[i].output = nil
+        items[i].error = nil
+        done = false
+    }
+
+    func finishQuit() {
+        if quitPending && !busy {
+            quitPending = false
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+    }
+}

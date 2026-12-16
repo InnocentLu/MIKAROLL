@@ -1,1246 +1,1206 @@
+import json
 import os
+import plistlib
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from enum import Enum
+import math
+from pathlib import Path
+from queue import Empty, Queue
+import subprocess
 import sys
-
-if getattr(sys, 'frozen', False):
-    # PyInstaller 打包环境
-    base_path = sys._MEIPASS
-    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = os.path.join(base_path, "ms-playwright")
-
-import re
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
+
 import customtkinter as ctk
-from PIL import Image, ImageSequence
+
+from engines.converter import convert_file, convert_pdf_pages
+from engines.detection import detect_format
+from engines.formats import (
+    IMAGE_INPUTS, MARKDOWN, PRESENTATIONS, VIDEO_INPUTS, VIDEO_TARGETS,
+    format_label, is_package, recommended_format, target_formats,
+)
+from engines.markdown_engine import MarkdownStructure, inspect_markdown, source_stamp
+from engines.pdf_options import PdfCapabilities, PdfOptions, pdf_capabilities
+from engines.settings import ImageSettings, VideoSettings
+from ui.dialogs import AdjustmentDialog, OutputOptions
+from ui.messages import failure_message
+from ui.row_actions import RowActionsPopover
+from ui.theme import (
+    DEFAULT_THEME, INK, SECTION_GAP, SURFACE, THEMES, TITLE_SIZE, WINDOW_PADDING,
+    WorkbenchStyle, button, label, palette_preview,
+)
+from ui.workbench import ActivityPanel, ImportPanel, OutputChooser, QueuePanel
+from utils.helpers import ConversionCancelled
+
+
+if getattr(sys, "frozen", False):
+    packed_browsers = Path(sys._MEIPASS) / "ms-playwright"
+    if packed_browsers.is_dir():
+        os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(packed_browsers))
+
 
 def get_resource_path(relative_path):
-    """ 获取资源的绝对路径，兼容开发环境与 PyInstaller 打包环境 """
-    if hasattr(sys, '_MEIPASS'):
-        return os.path.join(sys._MEIPASS, relative_path)
-    return os.path.join(os.path.abspath("."), relative_path)
+    return str(Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / relative_path)
 
-import json
 
-def get_data_dir():
-    if getattr(sys, 'frozen', False):
-        return os.path.dirname(sys.executable)
-    return os.path.dirname(os.path.abspath(__file__))
+def test_version():
+    if not getattr(sys, "frozen", False) or sys.platform != "darwin":
+        return None
+    info_path = Path(sys.executable).parent.parent / "Info.plist"
+    try:
+        with info_path.open("rb") as stream:
+            info = plistlib.load(stream)
+        if info.get("CFBundleIdentifier", "").startswith("com.innocentlu.mikaroll.test"):
+            return info.get("CFBundleShortVersionString")
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        pass
+    return None
+
+
+def get_config_path():
+    if not getattr(sys, "frozen", False):
+        override = os.environ.get("MIKAROLL_CONFIG_PATH")
+        return Path(override).expanduser().absolute() if override else Path(__file__).resolve().with_name("config.json")
+    if sys.platform == "darwin":
+        version = test_version()
+        name = f"MikaRoll {version} Test" if version else "MikaRoll"
+        return Path.home() / "Library" / "Application Support" / name / "config.json"
+    return Path(os.environ.get("APPDATA", Path.home())) / "MikaRoll" / "config.json"
+
 
 def load_config():
-    config_path = os.path.join(get_data_dir(), "config.json")
+    path = get_config_path()
+    if not path.exists() and getattr(sys, "frozen", False):
+        path = Path(sys.executable).with_name("config.json")
     try:
-        with open(config_path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
         return {}
 
+
 def save_config(key, value):
-    config_path = os.path.join(get_data_dir(), "config.json")
-    cfg = load_config()
-    cfg[key] = value
+    path = get_config_path()
+    config = load_config()
+    config[key] = value
     try:
-        with open(config_path, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"Failed to save config: {e}")
-
-try:
-    from tkinterdnd2 import DND_FILES, TkinterDnD
-    HAS_DND = True
-except ImportError:
-    HAS_DND = False
-    class TkinterDnD:
-        class Tk(tk.Tk): pass
-
-from engines.image_engine import convert_image
-from engines.audio_engine import convert_audio_video
-from engines.doc_engine import convert_document
-from utils.helpers import get_unique_filename
-
-CONVERSION_MAP = {
-    '.pptx': ['.pdf', '.key', '.docx', '.png', '.jpg'],
-    '.ppt': ['.pdf', '.key', '.docx', '.png', '.jpg'],
-    '.key': ['.pdf', '.pptx', '.png', '.jpg'],
-    '.docx': ['.pdf', '.pages', '.md', '.txt'],
-    '.doc': ['.pdf', '.pages', '.md', '.txt'],
-    '.pages': ['.pdf', '.docx', '.txt'],
-    '.xlsx': ['.pdf', '.numbers', '.csv'],
-    '.xls': ['.pdf', '.numbers', '.csv'],
-    '.numbers': ['.pdf', '.xlsx', '.csv'],
-    '.pdf': ['.docx', '.png', '.jpg', '.txt'],
-    '.md': ['.pdf', '.docx', '.html', '.txt'],
-    '.markdown': ['.pdf', '.docx', '.html', '.txt'],
-    '.jpg': ['.png', '.jpg', '.webp', '.bmp', '.ico'],
-    '.jpeg': ['.png', '.jpg', '.webp', '.bmp', '.ico'],
-    '.png': ['.png', '.jpg', '.webp', '.bmp', '.ico'],
-    '.webp': ['.png', '.jpg', '.webp', '.bmp', '.ico'],
-    '.bmp': ['.png', '.jpg', '.webp', '.bmp', '.ico'],
-    '.tiff': ['.png', '.jpg', '.webp', '.bmp', '.ico'],
-    '.ico': ['.png', '.jpg', '.webp', '.bmp', '.ico'],
-    '.avif': ['.png', '.jpg', '.webp', '.bmp', '.ico'],
-    '.mp3': ['.mp3', '.wav', '.flac', '.aac', '.ogg'],
-    '.wav': ['.mp3', '.wav', '.flac', '.aac', '.ogg'],
-    '.flac': ['.mp3', '.wav', '.flac', '.aac', '.ogg'],
-    '.aac': ['.mp3', '.wav', '.flac', '.aac', '.ogg'],
-    '.ogg': ['.mp3', '.wav', '.flac', '.aac', '.ogg'],
-    '.m4a': ['.mp3', '.wav', '.flac', '.aac', '.ogg'],
-    '.mflac': ['.flac', '.mp3', '.wav', '.aac', '.ogg'],
-    '.mflac0': ['.flac', '.mp3', '.wav', '.aac', '.ogg'],
-    '.mgg': ['.ogg', '.mp3', '.wav', '.flac', '.aac'],
-    '.mgg0': ['.ogg', '.mp3', '.wav', '.flac', '.aac'],
-    '.mgg1': ['.ogg', '.mp3', '.wav', '.flac', '.aac'],
-    '.mggl': ['.ogg', '.mp3', '.wav', '.flac', '.aac'],
-    '.qmcflac': ['.flac', '.mp3', '.wav', '.aac', '.ogg'],
-    '.qmcogg': ['.ogg', '.mp3', '.wav', '.flac', '.aac'],
-    '.qmc0': ['.mp3', '.wav', '.flac', '.aac', '.ogg'],
-    '.qmc2': ['.ogg', '.mp3', '.wav', '.flac', '.aac'],
-    '.qmc3': ['.mp3', '.wav', '.flac', '.aac', '.ogg'],
-    '.qmc4': ['.ogg', '.mp3', '.wav', '.flac', '.aac'],
-    '.qmc6': ['.ogg', '.mp3', '.wav', '.flac', '.aac'],
-    '.qmc8': ['.ogg', '.mp3', '.wav', '.flac', '.aac'],
-    '.mp4': ['.mp3', '.wav', '.gif', '.mp4'],
-    '.mkv': ['.mp3', '.wav', '.gif', '.mp4'],
-    '.avi': ['.mp3', '.wav', '.gif', '.mp4'],
-    '.mov': ['.mp3', '.wav', '.gif', '.mp4'],
-}
-
-THEMES = {
-    "浅紫": {
-        "mode": "light",
-        "bg": "#F3F0FF",
-        "frame_bg": "#E8E1FF",
-        "btn_primary": "#9B82F3",
-        "text": "#3D2B8E"
-    },
-    "少女粉": {
-        "mode": "light",
-        "bg": "#FFF0F5",
-        "frame_bg": "#FFE4E1",
-        "btn_primary": "#FF9FB3",
-        "text": "#4A4A4A"
-    },
-    "浅绿": {
-        "mode": "light",
-        "bg": "#F0FFF0",
-        "frame_bg": "#E8F5E9",
-        "btn_primary": "#81C784",
-        "text": "#2E7D32"
-    },
-    "淡蓝": {
-        "mode": "light",
-        "bg": "#F0F8FF",
-        "frame_bg": "#E3F2FD",
-        "btn_primary": "#64B5F6",
-        "text": "#1565C0"
-    }
-}
-
-if HAS_DND:
-    class CTk_DnD(ctk.CTk, TkinterDnD.DnDWrapper):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.TkdndVersion = TkinterDnD._require(self)
-else:
-    class CTk_DnD(ctk.CTk):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
         pass
 
 
-# ─────────────────────────────────────────────
-#  工具函数：hex 颜色插值
-# ─────────────────────────────────────────────
-# Tkinter named-gray → hex lookup table
-_GRAY_HEX = {
-    'gray14': '#242424',
-    'gray17': '#2b2b2b',
-    'gray22': '#383838',
-    'gray25': '#404040',
-    'gray50': '#808080',
-    'gray90': '#e5e5e5',
-}
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+except ImportError:
+    class CTk_DnD(ctk.CTk):
+        drop_available = False
+else:
+    class CTk_DnD(ctk.CTk, TkinterDnD.DnDWrapper):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            try:
+                TkinterDnD._require(self)
+            except (RuntimeError, tk.TclError):
+                self.drop_available = False
+            else:
+                self.drop_available = True
 
-def _normalize_color(c: str) -> str:
-    """把 'grayXX' 形式规范化为 hex，其他 hex 直接返回"""
-    c = c.strip()
-    if c in _GRAY_HEX:
-        return _GRAY_HEX[c]
-    if c.startswith('gray'):
-        try:
-            v = int(float(c[4:]) / 100 * 255)
-            return _rgb_to_hex(v, v, v)
-        except Exception:
-            return '#c8c8c8'
-    return c
 
-def _hex_to_rgb(hex_color: str):
-    """将 '#RRGGBB' 或 'grayXX' 转为 (r,g,b)"""
-    hex_color = _normalize_color(hex_color)
-    hx = hex_color.lstrip('#')
-    if len(hx) == 3:
-        hx = ''.join(c*2 for c in hx)
+def system_reduced_motion():
+    if sys.platform != "darwin":
+        return False
     try:
-        return tuple(int(hx[i:i+2], 16) for i in (0, 2, 4))
-    except Exception:
-        return (128, 128, 128)
-
-def _rgb_to_hex(r, g, b):
-    return f'#{int(r):02x}{int(g):02x}{int(b):02x}'
-
-def _lerp_color(c1: str, c2: str, t: float) -> str:
-    """在两个颜色之间线性插值，t ∈ [0,1]"""
-    r1, g1, b1 = _hex_to_rgb(c1)
-    r2, g2, b2 = _hex_to_rgb(c2)
-    return _rgb_to_hex(r1 + (r2 - r1) * t, g1 + (g2 - g1) * t, b1 + (b2 - b1) * t)
-
-def _adjust_color(hex_color, amount=10):
-    hex_color = hex_color.lstrip('#')
-    if hex_color.startswith('gray') or len(hex_color) < 6:
-        return '#888888'
-    r, g, b = tuple(int(hex_color[i:i+2], 16) for i in (0, 2, 4))
-    r = max(0, min(255, r + amount))
-    g = max(0, min(255, g + amount))
-    b = max(0, min(255, b + amount))
-    return f'#{r:02x}{g:02x}{b:02x}'
+        preference = subprocess.run(
+            ["/usr/bin/defaults", "read", "com.apple.universalaccess", "reduceMotion"],
+            capture_output=True, text=True, timeout=.4,
+        )
+        return preference.stdout.strip().casefold() in {"1", "true", "yes"}
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
-# ─────────────────────────────────────────────
-#  AnimationManager：统一管理所有动画
-# ─────────────────────────────────────────────
-class AnimationManager:
-    """
-    集中管理 Tkinter after() 定时动画，避免多处 after_cancel 遗漏导致的内存泄漏。
-    """
-    def __init__(self, root):
-        self.root = root
-        self._tasks = {}          # name -> after_id
-        self._bindings = {}       # widget -> (enter_id, leave_id)
+class TaskState(Enum):
+    READY = "待转换"
+    RUNNING = "转换中"
+    DONE = "已完成"
+    FAILED = "失败"
+    CANCELLED = "已取消"
 
-    def cancel(self, name):
-        if name in self._tasks:
-            try:
-                self.root.after_cancel(self._tasks[name])
-            except Exception:
-                pass
-            del self._tasks[name]
 
-    def cancel_all(self):
-        for name in list(self._tasks.keys()):
-            self.cancel(name)
+@dataclass
+class ConversionTask:
+    path: Path
+    target: str
+    source_type: str
+    detection_note: str = ""
+    state: TaskState = TaskState.READY
+    result: Path | None = None
+    detail: str = ""
+    pdf_options: PdfOptions = PdfOptions()
+    source_version: tuple | None = None
+    structure: MarkdownStructure | None = None
+    scan_error: str = ""
 
-    def schedule(self, name, delay_ms, callback):
-        self.cancel(name)
-        aid = self.root.after(delay_ms, callback)
-        self._tasks[name] = aid
 
-    # ── 1. 卡片悬停浮起 ──────────────────────────────────
-    def hover_float(self, widget, color_getter, steps=8, interval=15):
-        """
-        绑定卡片悬停渐变效果。
-        color_getter: 调用时返回 (base_color, hover_color) 元组的函数。
-        每次动画执行时动态读取当前主题颜色，避免题色固化导致的错乱。
-        """
-        state = {'t': 0.0, 'direction': 0}
+@dataclass(frozen=True)
+class ConversionJob:
+    key: str
+    source: Path
+    target: str
+    folder: Path
+    pdf_options: PdfOptions | None
 
-        def _animate():
-            d = state['direction']
-            if d == 0:
-                return
-            t = max(0.0, min(1.0, state['t'] + d / steps))
-            state['t'] = t
-            try:
-                base, hover = color_getter()
-                widget.configure(fg_color=_lerp_color(base, hover, t))
-            except Exception:
-                return
-            if (d == 1 and t < 1.0) or (d == -1 and t > 0.0):
-                self.schedule(f'hover_{id(widget)}', interval, _animate)
 
-        def _on_enter(e):
-            # 只有当鼠标真正进入卡片内部（而非子控件之间移动）时才触发
-            if e.widget == widget or str(e.widget).startswith(str(widget)):
-                state['direction'] = 1
-                _animate()
-
-        def _on_leave(e):
-            # 只有鼠标真正离开整个卡片范围时才触发还原
-            try:
-                x, y = e.x_root, e.y_root
-                wx = widget.winfo_rootx()
-                wy = widget.winfo_rooty()
-                ww = widget.winfo_width()
-                wh = widget.winfo_height()
-                if not (wx <= x < wx + ww and wy <= y < wy + wh):
-                    state['direction'] = -1
-                    _animate()
-            except Exception:
-                state['direction'] = -1
-                _animate()
-
-        return _on_enter, _on_leave
-
-    def _bind_children(self, widget, event, callback):
-        for child in widget.winfo_children():
-            try:
-                child.bind(event, callback, add='+')
-            except Exception:
-                pass
-            self._bind_children(child, event, callback)
-
-    # ── 2. 按钮呼吸光晕 ──────────────────────────────────
-    def start_pulse(self, widget, color1: str, color2: str, period_ms=1200):
-        """让按钮颜色在 color1 ↔ color2 间缓慢呼吸"""
-        self.cancel('pulse')
-        import math
-        start_time = [0]
-        import time
-        start_time[0] = time.time()
-
-        def _pulse():
-            elapsed = time.time() - start_time[0]
-            t = (math.sin(elapsed * 2 * math.pi / (period_ms / 1000)) + 1) / 2
-            try:
-                widget.configure(fg_color=_lerp_color(color1, color2, t))
-            except Exception:
-                return
-            self.schedule('pulse', 30, _pulse)
-
-        _pulse()
-
-    def stop_pulse(self, widget, restore_color: str):
-        self.cancel('pulse')
+def inspect_source(path, source_type, changed):
+    detected = detect_format(path) if changed else None
+    actual = detected.extension if detected is not None else source_type
+    structure = None
+    problem = ""
+    if actual in MARKDOWN:
         try:
-            widget.configure(fg_color=restore_color)
-        except Exception:
-            pass
-
-    # ── 3. 拖入/选择闪光反馈 ──────────────────────────────
-    def flash_widget(self, widget, flash_color: str, base_color: str, flashes=2, duration=120):
-        """快速闪烁 widget 背景色"""
-        self.cancel('flash')
-        seq = ([flash_color, base_color] * flashes)
-        idx = [0]
-
-        def _next():
-            if idx[0] >= len(seq):
-                try:
-                    widget.configure(fg_color=base_color)
-                except Exception:
-                    pass
-                return
-            try:
-                widget.configure(fg_color=seq[idx[0]])
-            except Exception:
-                return
-            idx[0] += 1
-            self.schedule('flash', duration, _next)
-
-        _next()
-
-    # ── 4. 打字机状态文字 ──────────────────────────────────
-    def typewriter(self, var: tk.StringVar, full_text: str, delay_ms=25):
-        """逐字显示 full_text 到 StringVar"""
-        self.cancel('typewriter')
-        var.set('')
-        chars = [0]
-
-        def _type():
-            n = chars[0]
-            if n <= len(full_text):
-                var.set(full_text[:n])
-                chars[0] = n + 1
-                self.schedule('typewriter', delay_ms, _type)
-
-        _type()
-
-    # ── 5. 主题背景颜色渐变过渡 ──────────────────────────────
-    def fade_bg(self, widget, from_color: str, to_color: str, steps=16, interval=18, attr='fg_color'):
-        """在 steps 帧内将 widget 的背景色从 from_color 渐变到 to_color"""
-        self.cancel(f'fade_{id(widget)}')
-        step = [0]
-
-        def _fade():
-            s = step[0]
-            if s > steps:
-                return
-            t = s / steps
-            color = _lerp_color(from_color, to_color, t)
-            try:
-                if attr == 'fg_color':
-                    widget.configure(fg_color=color)
-                else:
-                    widget.configure(**{attr: color})
-            except Exception:
-                return
-            step[0] += 1
-            self.schedule(f'fade_{id(widget)}', interval, _fade)
-
-        _fade()
+            structure = inspect_markdown(path)
+        except UnicodeError:
+            problem = "无法读取 UTF-8 文档标题"
+        except (OSError, ValueError, RuntimeError):
+            problem = "无法检查文档标题"
+    return detected, structure, problem
 
 
-# ─────────────────────────────────────────────
-#  MascotManager
-# ─────────────────────────────────────────────
-class MascotManager:
-    def __init__(self, parent_widget, size=(300, 360)):
-        self.parent = parent_widget
-        self.size = size
-        self.frames = []
-        self.start_img = None
-        self.down_img = None
-        self.gif_delay = 50
-        
-        self.is_doing = False
-        self.frame_idx = 0
-        self.timer_id = None
-        
-        self.label = ctk.CTkLabel(self.parent, text="看板娘图片缺失\n(请在image文件夹放start/doing/down)", font=ctk.CTkFont(size=14))
-        self.label.pack(expand=True, fill=tk.BOTH, padx=10, pady=10)
-        
-        self._load_images()
-        self.show_start()
-        
-    def _get_proportional_size(self, img_size):
-        orig_w, orig_h = img_size
-        max_w, max_h = self.size
-        ratio = min(max_w / orig_w, max_h / orig_h)
-        return (int(orig_w * ratio), int(orig_h * ratio))
-
-    def _load_images(self):
-        try:
-            start_png = get_resource_path("image/start.png")
-            start_jpg = get_resource_path("image/start.jpg")
-            if os.path.exists(start_png):
-                img = Image.open(start_png)
-                self.start_img = ctk.CTkImage(light_image=img, dark_image=img, size=self._get_proportional_size(img.size))
-            elif os.path.exists(start_jpg):
-                img = Image.open(start_jpg)
-                self.start_img = ctk.CTkImage(light_image=img, dark_image=img, size=self._get_proportional_size(img.size))
-                
-            down_jpg = get_resource_path("image/down.jpg")
-            if os.path.exists(down_jpg):
-                img = Image.open(down_jpg)
-                self.down_img = ctk.CTkImage(light_image=img, dark_image=img, size=self._get_proportional_size(img.size))
-                
-            doing_gif = get_resource_path("image/doing.gif")
-            doing_jpg = get_resource_path("image/doing.jpg")
-            doing_png = get_resource_path("image/doing.png")
-            if os.path.exists(doing_gif):
-                gif = Image.open(doing_gif)
-                self.gif_delay = gif.info.get('duration', 50) or 50
-                target_sz = self._get_proportional_size(gif.size)
-                for frame in ImageSequence.Iterator(gif):
-                    frame_img = frame.copy().convert("RGBA")
-                    self.frames.append(ctk.CTkImage(light_image=frame_img, dark_image=frame_img, size=target_sz))
-            elif os.path.exists(doing_jpg):
-                img = Image.open(doing_jpg)
-                self.frames.append(ctk.CTkImage(light_image=img, dark_image=img, size=self._get_proportional_size(img.size)))
-            elif os.path.exists(doing_png):
-                img = Image.open(doing_png)
-                self.frames.append(ctk.CTkImage(light_image=img, dark_image=img, size=self._get_proportional_size(img.size)))
-        except Exception as e:
-            print(f"Mascot load error: {e}")
-
-    def show_start(self):
-        self.is_doing = False
-        self._cancel_timer()
-        if self.start_img:
-            self.label.configure(image=self.start_img, text="")
-            
-    def show_down(self):
-        self.is_doing = False
-        self._cancel_timer()
-        if self.down_img:
-            self.label.configure(image=self.down_img, text="")
-            
-    def start_doing(self):
-        self.is_doing = True
-        self.frame_idx = 0
-        if self.frames:
-            self._animate_loop()
-
-    def _animate_loop(self):
-        if not self.is_doing or not self.frames:
-            return
-        self.label.configure(image=self.frames[self.frame_idx], text="")
-        self.frame_idx = (self.frame_idx + 1) % len(self.frames)
-        self.timer_id = self.parent.after(self.gif_delay, self._animate_loop)
-        
-    def _cancel_timer(self):
-        if self.timer_id is not None:
-            self.parent.after_cancel(self.timer_id)
-            self.timer_id = None
-
-
-# ─────────────────────────────────────────────
-#  主应用
-# ─────────────────────────────────────────────
 class UniversalConverterApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("MikaRoll - Universal Converter")
-        self.root.geometry("980x680")
-        self.root.minsize(850, 600)
-        
-        ctk.set_default_color_theme("blue")
-        
-        # 动画管理器
-        self.anim = AnimationManager(root)
-        
-        self.card_frames = []
-        self.primary_buttons = []
-        self.secondary_buttons = []
-        self.labels = []
+        version = test_version()
+        root.title(f"MikaRoll {version} 测试版" if version else "MikaRoll")
+        root.geometry("1040x650")
+        root.minsize(720, 510)
 
-        # ── 顶部栏 ──────────────────────────────
-        top_frame = ctk.CTkFrame(self.root, fg_color="transparent")
-        top_frame.pack(fill=tk.X, padx=25, pady=(15, 0))
-        
-        title_lbl = ctk.CTkLabel(top_frame, text="MikaRoll", font=ctk.CTkFont(size=22, weight="bold"))
-        title_lbl.pack(side=tk.LEFT)
-        self.labels.append(title_lbl)
-        
-        self.theme_combo = ctk.CTkOptionMenu(
-            top_frame,
-            values=list(THEMES.keys()),
-            command=self.on_theme_change,
-            width=130,
-            height=34,
-            corner_radius=10,
-            font=ctk.CTkFont(family="Microsoft YaHei", size=13),
-            dropdown_font=ctk.CTkFont(family="Microsoft YaHei", size=13),
-        )
-        self.theme_combo.pack(side=tk.RIGHT)
-        
-        theme_lbl = ctk.CTkLabel(top_frame, text="视觉主题: ", font=ctk.CTkFont(weight="bold"))
-        theme_lbl.pack(side=tk.RIGHT, padx=(0, 10))
-        self.labels.append(theme_lbl)
-
-        # ── 中部双栏 ─────────────────────────────
-        self.main_frame = ctk.CTkFrame(self.root, fg_color="transparent")
-        self.main_frame.pack(fill=tk.BOTH, expand=True, padx=25, pady=(15, 25))
-
-        left_pane = ctk.CTkFrame(self.main_frame, fg_color="transparent", width=460)
-        left_pane.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 15))
-
-        # ── Step 1: 导入文件 ──
-        self.drop_area = ctk.CTkFrame(left_pane, corner_radius=15)
-        self.drop_area.pack(fill=tk.X, pady=(0, 15))
-        self.card_frames.append(self.drop_area)
-
-        lbl1 = ctk.CTkLabel(self.drop_area, text="第一步: 导入文件 (支持拖拽)", font=ctk.CTkFont(weight="bold"))
-        lbl1.pack(anchor=tk.W, padx=15, pady=(15, 5))
-        self.labels.append(lbl1)
-
-        row1 = ctk.CTkFrame(self.drop_area, fg_color="transparent")
-        row1.pack(fill=tk.X, padx=15, pady=(0, 15))
-
-        self.input_path_var = tk.StringVar()
-        self.input_entry = ctk.CTkEntry(row1, textvariable=self.input_path_var, height=35)
-        self.input_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 15))
-        self.input_entry.bind('<KeyRelease>', self.on_input_change)
-
-        self.browse_input_btn = ctk.CTkButton(
-            row1, text="浏览...", command=self.browse_input, width=80, height=35,
-            fg_color="transparent", border_width=2
-        )
-        self.browse_input_btn.pack(side=tk.RIGHT)
-        self.secondary_buttons.append(self.browse_input_btn)
-
-        if HAS_DND:
-            self.root.drop_target_register(DND_FILES)
-            self.root.dnd_bind('<<Drop>>', self.on_drop)
-        else:
-            warn_lbl = ctk.CTkLabel(self.drop_area, text="提示: 未检测到 tkinterdnd2，无法支持拖拽", text_color="#E57373")
-            warn_lbl.pack(anchor=tk.W, padx=15, pady=(0, 10))
-
-        # ── Step 2: 目标格式 ──
-        format_frame = ctk.CTkFrame(left_pane, corner_radius=15)
-        format_frame.pack(fill=tk.X, pady=(0, 15))
-        self.card_frames.append(format_frame)
-
-        lbl2 = ctk.CTkLabel(format_frame, text="第二步: 选择目标格式", font=ctk.CTkFont(weight="bold"))
-        lbl2.pack(anchor=tk.W, padx=15, pady=(15, 5))
-        self.labels.append(lbl2)
-
-        row2 = ctk.CTkFrame(format_frame, fg_color="transparent")
-        row2.pack(fill=tk.X, padx=15, pady=(0, 15))
-
-        lbl_to = ctk.CTkLabel(row2, text="转换为:")
-        lbl_to.pack(side=tk.LEFT, padx=(0, 10))
-        self.labels.append(lbl_to)
-
-        self.target_format_var = tk.StringVar(value="请先选择源文件")
-        self.format_combo = ctk.CTkOptionMenu(
-            row2, variable=self.target_format_var,
-            values=["请先选择源文件"],
-            width=150, height=35,
-            corner_radius=10,
-            font=ctk.CTkFont(family="Microsoft YaHei", size=13),
-            dropdown_font=ctk.CTkFont(family="Microsoft YaHei", size=13),
-        )
-        self.format_combo.pack(side=tk.LEFT)
-
-        # ── Step 3: 输出设置 ──
-        dir_frame = ctk.CTkFrame(left_pane, corner_radius=15)
-        dir_frame.pack(fill=tk.X, pady=(0, 15))
-        self.card_frames.append(dir_frame)
-
-        lbl3 = ctk.CTkLabel(dir_frame, text="第三步: 输出设置", font=ctk.CTkFont(weight="bold"))
-        lbl3.pack(anchor=tk.W, padx=15, pady=(15, 5))
-        self.labels.append(lbl3)
-
-        row3 = ctk.CTkFrame(dir_frame, fg_color="transparent")
-        row3.pack(fill=tk.X, padx=15, pady=(0, 10))
-
-        lbl_out = ctk.CTkLabel(row3, text="输出目录:")
-        lbl_out.pack(side=tk.LEFT, padx=(0, 10))
-        self.labels.append(lbl_out)
-
-        self.output_path_var = tk.StringVar()
-        self.output_entry = ctk.CTkEntry(row3, textvariable=self.output_path_var, height=35)
-        self.output_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 15))
-
-        self.browse_out_btn = ctk.CTkButton(
-            row3, text="更改...", command=self.browse_output, width=80, height=35,
-            fg_color="transparent", border_width=2
-        )
-        self.browse_out_btn.pack(side=tk.RIGHT)
-        self.secondary_buttons.append(self.browse_out_btn)
-
-        # 添加页码复选框
-        self.format_enhance_var = tk.BooleanVar(value=False)
-        self.format_enhance_cb = ctk.CTkCheckBox(dir_frame, text="添加目录与底部页码", variable=self.format_enhance_var)
-        self.format_enhance_cb.pack(anchor=tk.W, padx=15, pady=(5, 0))
-
-        self.filename_mode_var = tk.StringVar(value="keep")
-        self.keep_rb = ctk.CTkRadioButton(
-            dir_frame, text="保持原文件名",
-            variable=self.filename_mode_var, value="keep",
-            command=self.on_filename_mode_change
-        )
-        self.keep_rb.pack(anchor=tk.W, padx=15, pady=(0, 10))
-
-        row4 = ctk.CTkFrame(dir_frame, fg_color="transparent")
-        row4.pack(fill=tk.X, padx=15, pady=(0, 15))
-
-        self.custom_rb = ctk.CTkRadioButton(
-            row4, text="自定义文件名",
-            variable=self.filename_mode_var, value="custom",
-            command=self.on_filename_mode_change
-        )
-        self.custom_rb.pack(side=tk.LEFT, padx=(0, 15))
-
-        self.custom_filename_var = tk.StringVar()
-        self.custom_filename_entry = ctk.CTkEntry(row4, textvariable=self.custom_filename_var, height=35, state='disabled')
-        self.custom_filename_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        self.open_folder_btn = ctk.CTkButton(
-            left_pane, text="打开输出文件夹",
-            command=self.open_output_folder, height=45,
-            fg_color="transparent", border_width=2
-        )
-        self.secondary_buttons.append(self.open_folder_btn)
-
-        # ── 右栏：看板娘 + 状态区 ──
-        right_pane = ctk.CTkFrame(self.main_frame, corner_radius=15, width=400)
-        right_pane.pack(side=tk.RIGHT, fill=tk.BOTH, expand=False)
-        right_pane.pack_propagate(False)
-        self.card_frames.append(right_pane)
-
-        mascot_frame = ctk.CTkFrame(right_pane, fg_color="transparent")
-        mascot_frame.pack(fill=tk.BOTH, expand=True, padx=15, pady=15)
-
-        self.mascot_mgr = MascotManager(mascot_frame, size=(340, 420))
-
-        bottom_right = ctk.CTkFrame(right_pane, fg_color="transparent")
-        bottom_right.pack(fill=tk.X, side=tk.BOTTOM, padx=20, pady=20)
-
-        self.status_var = tk.StringVar(value="就绪：等待导入文件")
-        self.status_label = ctk.CTkLabel(
-            bottom_right, textvariable=self.status_var,
-            font=ctk.CTkFont(size=13, weight="bold"),
-            wraplength=350, justify="left"
-        )
-        self.status_label.pack(fill=tk.X, pady=(0, 10))
-        self.labels.append(self.status_label)
-
-        self.progress_bar = ctk.CTkProgressBar(bottom_right, height=12, corner_radius=6)
-        self.progress_bar.set(0)
-        self.progress_bar.pack(fill=tk.X, pady=(0, 15))
-
-        btn_frame = ctk.CTkFrame(bottom_right, fg_color="transparent")
-        btn_frame.pack(fill=tk.X)
-
-        self.convert_btn = ctk.CTkButton(
-            btn_frame, text="开 始 转 换",
-            font=ctk.CTkFont(weight="bold", size=18),
-            command=self.start_conversion, height=55
-        )
-        self.convert_btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
-        self.primary_buttons.append(self.convert_btn)
-
-        self.stop_btn = ctk.CTkButton(
-            btn_frame, text="停 止 转 换",
-            font=ctk.CTkFont(weight="bold", size=16),
-            command=self.request_stop, height=55, width=120,
-            fg_color="#cccccc", text_color="#666666", hover_color="#bbbbbb", state="disabled"
-        )
-        self.stop_btn.pack(side=tk.RIGHT)
-
+        self.tasks = {}
+        self.source_reader = ThreadPoolExecutor(max_workers=2, thread_name_prefix="source-check")
+        self.source_checks = {}
+        self.source_timer = None
+        self.events = Queue()
         self.stop_requested = threading.Event()
-        self._is_breathing = False
+        self.is_running = False
+        self.run_ids = ()
+        self.appearance_dialog = None
+        self.options_dialog = None
+        self.tool_output = None
 
-        # ── 应用初始主题 ──
-        saved_theme = load_config().get("theme", "淡蓝")
-        if saved_theme not in THEMES:
-            saved_theme = "淡蓝"
-        self.theme_combo.set(saved_theme)
-        self._current_theme = saved_theme
-        self.on_theme_change(saved_theme, animate=False)
+        saved = load_config()
+        self.theme = saved.get("theme", DEFAULT_THEME)
+        if self.theme not in THEMES:
+            self.theme = DEFAULT_THEME
+        modes = ("源文件同目录", "指定文件夹")
+        mode = saved.get("output_mode", modes[0])
+        self.output_mode = tk.StringVar(value=mode if mode in modes else modes[0])
+        self.output_path_var = tk.StringVar(value=saved.get("output_directory", ""))
+        self.name_var = tk.StringVar()
+        self.image_width = tk.StringVar()
+        self.image_quality = tk.StringVar(value="90")
+        self.strip_exif = tk.BooleanVar()
+        self.video_width = tk.StringVar()
+        self.video_crf = tk.StringVar()
+        self.gif_start = tk.StringVar()
+        self.gif_duration = tk.StringVar()
+        self.subtitles = tk.StringVar()
+        default_motion = saved.get("reduce_motion")
+        self.reduced_motion = tk.BooleanVar(value=system_reduced_motion() if default_motion is None else default_motion)
 
-        # ── 首次启动彩蛋 ──
-        self.root.after(500, self._check_first_run)
+        self.appearance_mode = tk.StringVar(value=saved.get("appearance_mode", "light"))
+        if self.appearance_mode.get() not in ("light", "dark", "system"):
+            self.appearance_mode.set("light")
+        ctk.set_appearance_mode(self.appearance_mode.get())
+        self.styles = WorkbenchStyle(root)
+        root.grid_columnconfigure(0, weight=1)
+        root.grid_rowconfigure(1, weight=1)
 
-    def _check_first_run(self):
-        """检测是否为首次启动，弹出 Mika 主题欢迎弹窗"""
-        cfg = load_config()
-        if cfg.get("first_run_done"):
+        header = ctk.CTkFrame(root, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=WINDOW_PADDING, pady=(24, 24))
+        label(header, "MikaRoll", size=TITLE_SIZE, bold=True).pack(side="left")
+        self.advanced_button = button(header, "高级选项  ▾", self.show_advanced)
+        self.advanced_button.pack(side="right")
+
+        body = ctk.CTkFrame(root, fg_color="transparent")
+        body.grid(row=1, column=0, sticky="nsew", padx=WINDOW_PADDING, pady=(0, 32))
+        body.grid_columnconfigure(0, weight=3, minsize=365, uniform="workbench")
+        body.grid_columnconfigure(1, weight=2, minsize=230, uniform="workbench")
+        body.grid_rowconfigure(0, weight=1)
+
+        files = ctk.CTkFrame(body, fg_color="transparent")
+        files.grid(row=0, column=0, sticky="nsew", padx=(0, SECTION_GAP))
+        files.grid_columnconfigure(0, weight=1)
+        files.grid_rowconfigure(1, weight=1)
+        self.import_panel = ImportPanel(files, drop_available=root.drop_available, choose=self.show_import)
+        self.import_panel.grid(row=0, column=0, sticky="ew")
+        self.queue_panel = QueuePanel(files, selection_changed=self.update_selection)
+        self.queue_panel.grid(row=1, column=0, sticky="nsew", pady=(8, 16))
+        self.output = OutputChooser(files, choose=self.show_output_locations)
+        self.output.grid(row=2, column=0, sticky="ew")
+
+        self.activity = ActivityPanel(
+            body, resource_path=get_resource_path, start=self.start_conversion, stop=self.request_stop,
+            open_result=self.open_output,
+        )
+        self.activity.grid(row=0, column=1, sticky="nsew")
+
+        self.menu = tk.Menu(root, tearoff=False)
+        self.format_menu = tk.Menu(self.menu, tearoff=False)
+        self.row_actions = RowActionsPopover(root, self.queue_panel.canvas, self.set_row_pdf_option)
+        if root.drop_available:
+            for widget in (root, self.import_panel, self.import_panel.control, self.queue_panel.canvas):
+                widget.drop_target_register(DND_FILES)
+                widget.dnd_bind("<<DropEnter>>", self.on_drop_enter)
+                widget.dnd_bind("<<DropLeave>>", lambda event: self.import_panel.set_dragging(False))
+                widget.dnd_bind("<<Drop>>", self.on_drop)
+
+        modifier = "Command" if sys.platform == "darwin" else "Control"
+        root.bind(f"<{modifier}-a>", self.select_all_from_keyboard)
+        root.bind(f"<{modifier}-o>", lambda event: self.show_import())
+        root.bind(f"<{modifier}-Return>", lambda event: self.start_conversion())
+        root.bind(f"<{modifier}-comma>", lambda event: self.show_advanced())
+        root.bind("<Delete>", self.remove_from_keyboard)
+        root.bind("<BackSpace>", self.remove_from_keyboard)
+        root.bind("<<Paste>>", self.paste_paths)
+
+        self.on_theme_change(self.theme, persist=False)
+        ctk.AppearanceModeTracker.add(self._sync_appearance, root)
+        root.bind("<Destroy>", self._destroy_appearance, add="+")
+        self.update_selection()
+
+    def show_options(self):
+        if self.is_running:
+            return
+        if self.options_dialog is not None:
+            self.options_dialog.lift()
+            return
+        image, video = self._adjustable_targets(self.tasks.values())
+        pdfs = [self.tasks[key].path for key in self.queue_panel.selection() if self.tasks[key].source_type == ".pdf"]
+        tools = []
+        if image:
+            tools.append(("图像选项…", self.show_image_settings))
+        if video:
+            tools.append(("视频与 GIF 选项…", self.show_video_settings))
+        if pdfs:
+            tools.append(("PDF 工具…", lambda: self.show_pdf_tools(pdfs)))
+        if len(self.tasks) != 1 and not tools:
+            return
+        dialog = OutputOptions(
+            self.root, theme=THEMES[self.theme], name=self.name_var, show_name=len(self.tasks) == 1,
+            close=self.close_options, tools=tools,
+        )
+        self.options_dialog = dialog
+        self.refresh_controls()
+        dialog.wait_visibility()
+        dialog.grab_set()
+        dialog.initial_focus.focus_set()
+
+    def close_options(self):
+        if self.options_dialog is not None:
+            self.options_dialog.destroy()
+            self.options_dialog = None
+            self.root.after_idle(self.advanced_button.focus_force)
+
+    @staticmethod
+    def _adjustable_targets(tasks):
+        image = video = False
+        for task in tasks:
+            video |= task.target in VIDEO_TARGETS or (task.source_type in VIDEO_INPUTS and task.target == ".gif")
+            image |= task.source_type in IMAGE_INPUTS and task.target not in VIDEO_TARGETS
+        return image, video
+
+    def _show_adjustment(self, title, rows, help_text="", start=None):
+        parent = self.options_dialog
+
+        def close(dialog):
+            dialog.destroy()
+            if self.options_dialog is parent and parent.winfo_exists():
+                parent.grab_set()
+                parent.focus_set()
+
+        def done(dialog):
+            if start is None or start(dialog):
+                close(dialog)
+                if start is not None:
+                    self.close_options()
+
+        dialog = AdjustmentDialog(
+            parent, theme=THEMES[self.theme], title=title, rows=rows,
+            help_text=help_text, confirm="执行" if start else "完成", done=done,
+        )
+        dialog.protocol("WM_DELETE_WINDOW", lambda: close(dialog))
+        dialog.bind("<Escape>", lambda event: close(dialog))
+        dialog.wait_visibility()
+        dialog.grab_set()
+        dialog.focus_set()
+
+    def show_image_settings(self):
+        self._show_adjustment("图像选项", (
+            ("最大宽度（像素）", self.image_width, "entry"),
+            ("画质（1–100）", self.image_quality, "entry"),
+            ("移除 EXIF", self.strip_exif, "check"),
+        ), "最大宽度留空时保留原尺寸。")
+
+    def show_video_settings(self):
+        self._show_adjustment("视频与 GIF", (
+            ("最大宽度（像素）", self.video_width, "entry"),
+            ("CRF（0–51）", self.video_crf, "entry"),
+            ("GIF 起点（秒）", self.gif_start, "entry"),
+            ("GIF 时长（秒）", self.gif_duration, "entry"),
+            ("字幕文件", self.subtitles, "file"),
+        ), "可留空。CRF 适用于 H.264 和 WebM，字幕支持 SRT、ASS、SSA。")
+
+    def show_pdf_tools(self, sources):
+        pages = tk.StringVar()
+        extract = len(sources) == 1
+        self._show_adjustment(
+            "提取 PDF 页面" if extract else "合并 PDF",
+            (("页码范围", pages, "entry"),) if extract else (),
+            "例如 1,3-5" if extract else f"按队列顺序合并选中的 {len(sources)} 个 PDF。",
+            start=lambda dialog: self.start_pdf_tool(sources, pages.get().strip(), dialog),
+        )
+
+    def _output_folder(self):
+        if self.output_mode.get() == "指定文件夹":
+            value = self.output_path_var.get().strip()
+            if not value or not Path(value).expanduser().is_dir():
+                raise ValueError("请选择有效的输出文件夹。")
+            folder = Path(value).expanduser()
+            save_config("output_directory", str(folder))
+            return folder
+        return None
+
+    def start_pdf_tool(self, sources, pages, dialog):
+        try:
+            if len(sources) == 1 and not pages:
+                raise ValueError("请输入要提取的页码。")
+            folder = self._output_folder() or sources[0].parent
+        except ValueError as error:
+            messagebox.showerror("PDF 工具", str(error), parent=dialog)
+            return False
+        self.row_actions.close()
+        self.tool_output = None
+        self.stop_requested.clear()
+        self.is_running = True
+        pulse = not self.reduced_motion.get()
+        self.activity.progress.configure(mode="indeterminate" if pulse else "determinate")
+        if pulse:
+            self.activity.progress.start()
+        self.activity.mascot.start_doing()
+        self.set_notice("正在处理 PDF…")
+        self.refresh_controls()
+        threading.Thread(target=self.process_pdf_tool, args=(tuple(sources), folder, pages), daemon=True).start()
+        self.root.after(60, self.poll_events)
+        return True
+
+    def process_pdf_tool(self, sources, folder, pages):
+        try:
+            result = convert_pdf_pages(sources, folder, selection=pages, stop_event=self.stop_requested)
+        except ConversionCancelled:
+            self.events.put(("tool_cancelled", "", None))
+        except Exception as error:
+            self.events.put(("tool_error", "", str(error)))
+        else:
+            self.events.put(("tool_done", "", result))
+
+    def finish_pdf_tool(self, event, data):
+        self.is_running = False
+        self.activity.progress.stop()
+        self.activity.progress.configure(mode="determinate")
+        self.activity.progress.set(1 if event == "tool_done" else 0)
+        if event == "tool_done":
+            self.tool_output = data
+            self.activity.mascot.show_down()
+            self.set_notice(f"已生成 {data.name}", "success")
+        else:
+            self.activity.mascot.show_start()
+            self.set_notice("PDF 操作已停止" if event == "tool_cancelled" else data, "warning")
+        self.refresh_controls()
+
+    def set_appearance(self, mode, persist=True):
+        self.appearance_mode.set(mode)
+        ctk.set_appearance_mode(mode)
+        if persist:
+            save_config("appearance_mode", mode)
+
+    def _sync_appearance(self, _mode):
+        self.on_theme_change(self.theme, persist=False)
+
+    def _destroy_appearance(self, event):
+        if event.widget is self.root:
+            ctk.AppearanceModeTracker.remove(self._sync_appearance)
+
+    def on_theme_change(self, name, persist=True):
+        self.theme = name
+        if persist:
+            save_config("theme", name)
+        theme = THEMES[name]
+        self.root.configure(fg_color=theme.background)
+        self.styles.apply(theme)
+        self.import_panel.set_theme(theme)
+        self.queue_panel.set_theme(theme)
+        self.activity.set_theme(theme)
+        self.row_actions.sync_theme()
+        if self.appearance_dialog is not None:
+            self.style_appearance()
+
+    def show_appearance(self):
+        if self.appearance_dialog is not None:
+            self.appearance_dialog.lift()
             return
 
-        # ── 构建弹窗 ──
-        overlay = ctk.CTkFrame(self.root, fg_color="#2b2b2b")
-        overlay.place(relx=0, rely=0, relwidth=1, relheight=1)
-
-        popup = ctk.CTkFrame(overlay, width=420, height=340, corner_radius=20, fg_color="#FFF0F5", border_width=2, border_color="#FFB6C1")
-        popup.place(relx=0.5, rely=0.5, anchor="center")
-
-        # 尝试加载 icon 图片
-        try:
-            icon_img = Image.open(get_resource_path("image/icon.jpg"))
-            icon_img = icon_img.resize((80, 80), Image.LANCZOS)
-            icon_ctk = ctk.CTkImage(light_image=icon_img, dark_image=icon_img, size=(80, 80))
-            icon_label = ctk.CTkLabel(popup, image=icon_ctk, text="")
-            icon_label.pack(pady=(25, 10))
-        except Exception:
-            pass
-
-        # 标题
-        title = ctk.CTkLabel(
-            popup, text="✨ MikaRoll ✨",
-            font=ctk.CTkFont(size=22, weight="bold"),
-            text_color="#D4547A"
+        dialog = ctk.CTkToplevel(self.root)
+        self.appearance_dialog = dialog
+        dialog.withdraw()
+        dialog.title("外观")
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+        dialog.protocol("WM_DELETE_WINDOW", self.close_appearance)
+        dialog.bind("<Escape>", lambda event: self.close_appearance())
+        dialog.bind("<Return>", lambda event: self.close_appearance())
+        for key, offset in (("Left", -1), ("Right", 1), ("Up", -3), ("Down", 3)):
+            dialog.bind(f"<{key}>", lambda event, step=offset: self.step_theme(step))
+        self.appearance_title = ctk.CTkLabel(
+            dialog, text="工作台配色", anchor="w", font=ctk.CTkFont(size=23, weight="bold"),
         )
-        title.pack(pady=(5, 8))
-
-        # 彩蛋台词
-        msg = ctk.CTkLabel(
-            popup,
-            text="感谢 sensei 把 Mika 带回家！",
-            font=ctk.CTkFont(size=16),
-            text_color="#8B4567",
-            wraplength=350
+        self.appearance_title.pack(fill="x", padx=18, pady=(15, 8))
+        modes = ctk.CTkFrame(dialog, fg_color="transparent")
+        modes.pack(fill="x", padx=18, pady=(0, 12))
+        for text, mode in (("浅色", "light"), ("深色", "dark"), ("跟随系统", "system")):
+            ttk.Radiobutton(
+                modes, text=text, variable=self.appearance_mode, value=mode,
+                style="Mika.TRadiobutton", command=lambda selected=mode: self.set_appearance(selected),
+            ).pack(side="left", padx=(0, 12))
+        choices = ctk.CTkFrame(dialog, fg_color="transparent")
+        choices.pack(fill="both", padx=18)
+        self.appearance_choices = {}
+        for index, (name, theme) in enumerate(THEMES.items()):
+            row, column = divmod(index, 3)
+            button = ctk.CTkButton(
+                choices, text=name, image=palette_preview(theme), compound="top",
+                width=102, height=58, corner_radius=13, border_width=2,
+                command=lambda selected=name: self.on_theme_change(selected),
+            )
+            button.grid(row=row, column=column, padx=(0, 7) if column < 2 else 0, pady=(0, 7))
+            self.appearance_choices[name] = button
+        self.appearance_done = ctk.CTkButton(
+            dialog, text="完成", command=self.close_appearance, width=74, height=32, corner_radius=16,
         )
-        msg.pack(pady=(0, 5))
+        self.appearance_done.pack(anchor="e", padx=18, pady=(3, 13))
 
-        subtitle = ctk.CTkLabel(
-            popup,
-            text="愿每一次转换，都如魔法般顺滑 ♡",
-            font=ctk.CTkFont(size=13),
-            text_color="#C48BA0"
-        )
-        subtitle.pack(pady=(0, 20))
+        self.style_appearance()
+        self.root.update_idletasks()
+        dialog.update_idletasks()
+        width, height = dialog.winfo_reqwidth(), dialog.winfo_reqheight()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - width) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - height) // 2
+        dialog.geometry(f"{width}x{height}+{max(x, 0)}+{max(y, 0)}")
+        dialog.deiconify()
+        dialog.wait_visibility()
+        dialog.grab_set()
+        dialog.focus_set()
 
-        def _dismiss():
-            save_config("first_run_done", True)
-            overlay.destroy()
-
-        ok_btn = ctk.CTkButton(
-            popup, text="Mika，出发！",
-            fg_color="#FF9FB3", hover_color="#FF7A95",
-            text_color="white",
-            font=ctk.CTkFont(size=15, weight="bold"),
-            corner_radius=12, height=40, width=180,
-            command=_dismiss
-        )
-        ok_btn.pack(pady=(0, 20))
-
-    # ─────────────────────────────────────────────
-    #  主题应用
-    # ─────────────────────────────────────────────
-    def on_theme_change(self, theme_name, animate=True):
-        save_config("theme", theme_name)
-        cfg = THEMES[theme_name]
-
-        old_theme = getattr(self, '_current_theme', theme_name)
-        old_cfg   = THEMES.get(old_theme, cfg)
-        self._current_theme = theme_name
-
-        # 所有主题均为浅色模式，统一 set_appearance_mode
-        ctk.set_appearance_mode(cfg['mode'])
-
-        bg           = cfg['bg']
-        frame_bg     = cfg['frame_bg']
-        btn_primary  = cfg['btn_primary']
-        text_color   = cfg['text']
-        btn_hover    = _adjust_color(btn_primary, -20)
-        border_color = btn_primary
-
-        # 背景丝滑渐变（同为浅色模式，无跨模式重绘干扰）
-        if animate and old_theme != theme_name:
-            old_bg    = old_cfg['bg']
-            old_frame = old_cfg['frame_bg']
-            self.anim.fade_bg(self.root, old_bg,    bg,       steps=22, interval=14)
-            for frame in self.card_frames:
-                self.anim.fade_bg(frame,  old_frame, frame_bg, steps=22, interval=14)
-        else:
-            self.root.configure(fg_color=bg)
-            for frame in self.card_frames:
-                frame.configure(fg_color=frame_bg)
-
-        btn_hover_secondary = _adjust_color(frame_bg, -25)   # 比卡片背景明显暗一档
-        for btn in self.primary_buttons:
-            btn.configure(fg_color=btn_primary, text_color='#ffffff', hover_color=btn_hover)
-        for btn in self.secondary_buttons:
-            btn.configure(fg_color='transparent', text_color=text_color,
-                          border_color=border_color, hover_color=btn_hover_secondary)
-        for lbl in self.labels:
-            lbl.configure(text_color=text_color)
-
-        self.progress_bar.configure(progress_color=btn_primary)
-        self.keep_rb.configure(fg_color=btn_primary, text_color=text_color)
-        self.custom_rb.configure(fg_color=btn_primary, text_color=text_color)
-
-        # 下拉菜单完整主题适配（含弹出层颜色）
-        dropdown_bg    = _adjust_color(bg, -8)        # 弹窗背景比主背景略深
-        dropdown_hover = _adjust_color(btn_primary, 20)  # 悬停选中色偏亮
-        for combo in (self.format_combo, self.theme_combo):
-            combo.configure(
-                fg_color=bg,
-                button_color=btn_primary,
-                button_hover_color=btn_hover,
-                text_color=text_color,
-                dropdown_fg_color=dropdown_bg,
-                dropdown_hover_color=dropdown_hover,
-                dropdown_text_color=text_color,
+    def style_appearance(self):
+        theme = THEMES[self.theme]
+        self.appearance_dialog.configure(fg_color=theme.background)
+        self.appearance_title.configure(text_color=INK)
+        self.appearance_done.configure(fg_color=theme.accent, hover_color=theme.hover, text_color=theme.on_accent)
+        for name, button in self.appearance_choices.items():
+            active = name == self.theme
+            button.configure(
+                text=f"{name}  ✓" if active else name, fg_color=theme.tint if active else SURFACE,
+                border_color=theme.accent if active else SURFACE, hover_color=theme.sidebar, text_color=INK,
             )
 
-        self._bind_card_hover(frame_bg)
+    def step_theme(self, offset):
+        choices = tuple(THEMES)
+        self.on_theme_change(choices[(choices.index(self.theme) + offset) % len(choices)])
 
-        if not self._is_breathing:
-            glow_color = _adjust_color(btn_primary, 30)
-            self.anim.start_pulse(self.convert_btn, btn_primary, glow_color, period_ms=2000)
+    def close_appearance(self):
+        if self.appearance_dialog is not None:
+            self.appearance_dialog.destroy()
+            self.appearance_dialog = None
+            self.root.after_idle(self.advanced_button.focus_force)
 
-    def _bind_card_hover(self, frame_bg):
-        """为左侧卡片绑定悬停浮起效果。
-        只在首次调用时绑定事件，此后仅更新颜色读取函数就当可。
-        """
-        if not hasattr(self, '_hover_bound_cards'):
-            self._hover_bound_cards = set()
+    def set_notice(self, message, kind="normal"):
+        self.activity.set_notice(message, kind)
 
-        for frame in self.card_frames[:-1]:
-            if id(frame) not in self._hover_bound_cards:
-                # 当前主题颜色读取函数（闭包动态读取，不固化）
-                def make_getter(f=frame):
-                    def _getter():
-                        c = THEMES[self._current_theme]
-                        base  = c['frame_bg']
-                        hover = _adjust_color(c['frame_bg'], -14)
-                        return base, hover
-                    return _getter
+    def _post_menu(self, control):
+        self.row_actions.close()
+        self.menu.tk_popup(control.winfo_rootx(), control.winfo_rooty() + control.winfo_height())
 
-                enter_cb, leave_cb = self.anim.hover_float(frame, make_getter(frame))
-                frame.bind('<Enter>', enter_cb)
-                frame.bind('<Leave>', leave_cb)
-                self._hover_bound_cards.add(id(frame))
+    def show_import(self):
+        if self.is_running:
+            return
+        self.menu.delete(0, "end")
+        self.menu.add_command(label="导入文件…", command=self.browse_input)
+        self.menu.add_command(label="导入文件夹…", command=self.browse_input_folder)
+        self._post_menu(self.import_panel.control)
 
-    def _adjust_color(self, hex_color, amount=10):
-        return _adjust_color(hex_color, amount)
+    def show_output_locations(self):
+        if self.is_running:
+            return
+        self.menu.delete(0, "end")
+        self.menu.add_radiobutton(
+            label="源文件同目录", variable=self.output_mode, value="源文件同目录",
+            command=self.update_output_preference,
+        )
+        self.menu.add_command(label="选择文件夹…", command=self.browse_output)
+        self._post_menu(self.output.control)
 
-    # ─────────────────────────────────────────────
-    #  UI 状态切换
-    # ─────────────────────────────────────────────
-    def _set_ui_state(self, is_converting: bool):
-        state = 'disabled' if is_converting else 'normal'
-        self.input_entry.configure(state=state)
-        self.browse_input_btn.configure(state=state)
-        self.format_combo.configure(state=state)
-        self.output_entry.configure(state=state)
-        self.browse_out_btn.configure(state=state)
-        self.keep_rb.configure(state=state)
-        self.custom_rb.configure(state=state)
-        self.format_enhance_cb.configure(state=state)
-        self.convert_btn.configure(state=state)
+    def show_advanced(self):
+        if self.is_running:
+            return
+        self.menu.delete(0, "end")
+        adjustable = any(self._adjustable_targets(self.tasks.values()))
+        selected_pdf = any(self.tasks[key].source_type == ".pdf" for key in self.queue_panel.selection())
+        if len(self.tasks) == 1 or adjustable or selected_pdf:
+            self.menu.add_command(label="转换设置…", command=self.show_options)
+        self.menu.add_command(label="主题…", command=self.show_appearance)
+        self.menu.add_checkbutton(
+            label="减少动态效果", variable=self.reduced_motion, command=self.update_motion_preference,
+        )
+        if len(self.tasks) > 1:
+            self.menu.add_separator()
+            self.menu.add_command(label="全选文件", command=self.select_all)
+            selected = self.queue_panel.selection()
+            if len(selected) > 1:
+                if self.selection_formats:
+                    self.format_menu.delete(0, "end")
+                    for name, target in self.selection_formats.items():
+                        self.format_menu.add_command(
+                            label=name, command=lambda value=target: self.apply_format(selected, value),
+                        )
+                    self.menu.add_cascade(label="统一所选格式", menu=self.format_menu)
+                self.menu.add_command(label="移除所选文件", command=self.remove_selected)
+        self._post_menu(self.advanced_button)
 
-        if is_converting:
-            self.custom_filename_entry.configure(state='disabled')
-            # 激活“停止”按钮
-            c = THEMES[self._current_theme]
-            self.stop_btn.configure(
-                state="normal",
-                fg_color="#FF4C4C", hover_color="#D83A3A", text_color="white"
-            )
-        else:
-            if self.filename_mode_var.get() == "custom":
-                self.custom_filename_entry.configure(state='normal')
-            else:
-                self.custom_filename_entry.configure(state='disabled')
-            # 禁用“停止”按钮
-            self.stop_btn.configure(
-                state="disabled",
-                text="停 止 转 换",
-                fg_color="#cccccc", hover_color="#bbbbbb", text_color="#666666"
-            )
+    def update_motion_preference(self):
+        save_config("reduce_motion", self.reduced_motion.get())
+        self.refresh_controls()
 
-    def toggle_ui_state(self, disabled=False):
-        # 兼容旧代码调用
-        self._set_ui_state(disabled)
-
-    def request_stop(self):
-        if not self.stop_requested.is_set():
-            self.stop_requested.set()
-            self.anim.typewriter(self.status_var, "正在停止并清理资源，请稍候...", delay_ms=20)
-            self.stop_btn.configure(state="disabled", text="停 止 中 ...", fg_color="#cccccc")
-
-    # ─────────────────────────────────────────────
-    #  文件处理
-    # ─────────────────────────────────────────────
     def browse_input(self):
-        filenames = filedialog.askopenfilenames(title="选择要转换的文件")
-        if filenames:
-            self.handle_input_files(list(filenames))
+        if not self.is_running:
+            self.handle_input_files(filedialog.askopenfilenames(parent=self.root, title="导入文件"))
+
+    def browse_input_folder(self):
+        if not self.is_running:
+            folder = filedialog.askdirectory(parent=self.root, title="导入文件夹")
+            if folder:
+                self.handle_input_files((folder,))
+
+    def on_drop_enter(self, event):
+        self.import_panel.set_dragging(not self.is_running)
+        return "refuse_drop" if self.is_running else "copy"
 
     def on_drop(self, event):
-        files = self.root.tk.splitlist(event.data)
-        valid_files = [f for f in files if os.path.isfile(f)]
-        if valid_files:
-            self.handle_input_files(valid_files)
+        self.import_panel.set_dragging(False)
+        if self.is_running:
+            return "refuse_drop"
+        paths = self.root.tk.splitlist(event.data)
+        added = self.handle_input_files(paths)
+        if not added:
+            return "refuse_drop"
+        point = (getattr(event, "x_root", None), getattr(event, "y_root", None))
+        if not all(isinstance(value, int) for value in point):
+            point = None
+        self.activity.mascot.show_file_drop(point)
+        return "copy"
 
-    def handle_input_files(self, filepaths):
-        exts = set()
-        for fp in filepaths:
-            _, fname = os.path.split(fp)
-            clean = re.sub(r'@[^.]+', '', fname)
-            _, ext = os.path.splitext(clean)
-            exts.add(ext.lower())
+    def _queue_has_focus(self, event):
+        widget = str(event.widget)
+        return widget == str(self.queue_panel) or widget.startswith(str(self.queue_panel) + ".")
 
-        self.current_input_files = filepaths
-        if len(filepaths) == 1:
-            self.input_path_var.set(filepaths[0])
+    def paste_paths(self, event=None):
+        if event is not None and not self._queue_has_focus(event) and event.widget is not self.import_panel.control:
+            return
+        try:
+            paths = self.root.clipboard_get().splitlines()
+        except tk.TclError:
+            return
+        self.handle_input_files(paths)
+        return "break"
+
+    def handle_input_files(self, inputs):
+        if self.is_running or not inputs:
+            return ()
+        added = []
+        skipped = duplicates = empty_folders = unreadable_folders = 0
+
+        def note_unreadable_folder(_error):
+            nonlocal unreadable_folders
+            unreadable_folders += 1
+
+        for item in inputs:
+            initial = Path(item).expanduser().absolute()
+            if initial.is_dir() and not is_package(initial):
+                candidates = []
+                previous_errors = unreadable_folders
+                for folder, directories, files in os.walk(initial, onerror=note_unreadable_folder):
+                    directories[:] = sorted(name for name in directories if not name.startswith("."))
+                    packages = [name for name in directories if is_package(Path(folder) / name)]
+                    directories[:] = [name for name in directories if name not in packages]
+                    candidates.extend(Path(folder) / name for name in sorted(files + packages) if not name.startswith("."))
+                if not candidates and unreadable_folders == previous_errors:
+                    empty_folders += 1
+            else:
+                candidates = [initial]
+
+            for path in candidates:
+                if not (path.is_file() or is_package(path)):
+                    skipped += 1
+                    continue
+                try:
+                    task_id = str(path.resolve())
+                    if task_id in self.tasks:
+                        duplicates += 1
+                        continue
+                    version = source_stamp(path)
+                    detected = detect_format(path)
+                except (OSError, RuntimeError):
+                    skipped += 1
+                    continue
+                formats = target_formats(detected.extension)
+                if not formats:
+                    skipped += 1
+                    continue
+                task = ConversionTask(
+                    path, recommended_format(detected.extension, formats), detected.extension, detected.note,
+                    source_version=version,
+                )
+                self.queue_panel.add_row(
+                    task_id, path, formats={format_label(fmt, task.source_type): fmt for fmt in formats},
+                    change_format=lambda target, key=task_id: self.apply_format((key,), target),
+                    actions=lambda control, key=task_id: self.show_row_actions(key, control),
+                    open_result=lambda key=task_id: self._open_path(self.tasks[key].result, reveal=False),
+                )
+                self.tasks[task_id] = task
+                self.render_task(task_id)
+                self.request_source_check(task_id, version=version)
+                added.append(task_id)
+        if added:
+            if len(self.tasks) == 1:
+                self.name_var.set(self.tasks[added[0]].path.stem)
+            self.queue_panel.select(added[0], notify=False)
+            self.activity.mascot.show_start()
+            self.activity.progress.set(0)
+            self.tool_output = None
+        notes = [f"已导入 {len(added)} 项"] if added else []
+        if skipped:
+            notes.append(f"跳过 {skipped} 个不支持或无法读取的文件")
+        if duplicates:
+            notes.append(f"跳过 {duplicates} 个重复项")
+        if empty_folders:
+            notes.append("所选文件夹中没有可导入的文件" if not added and not skipped and not duplicates
+                         else f"{empty_folders} 个文件夹没有可导入的文件")
+        if unreadable_folders:
+            notes.append(f"{unreadable_folders} 个文件夹无法读取")
+        kind = "warning" if skipped or empty_folders or unreadable_folders else "normal"
+        self.set_notice(" · ".join(notes), kind)
+        self.update_selection()
+        return tuple(added)
+
+    def select_all_from_keyboard(self, event):
+        if self._queue_has_focus(event):
+            self.select_all()
+            return "break"
+
+    def select_all(self):
+        if not self.is_running:
+            self.queue_panel.select_all()
+
+    def remove_from_keyboard(self, event):
+        if self._queue_has_focus(event):
+            self.remove_selected()
+            return "break"
+
+    def remove_selected(self):
+        self.remove_tasks(self.queue_panel.selection())
+
+    def remove_tasks(self, keys):
+        if self.is_running:
+            return
+        for key in keys:
+            if key in self.tasks:
+                if self.row_actions.key == key:
+                    self.row_actions.close()
+                pending = self.source_checks.pop(key, None)
+                if pending:
+                    pending[0].cancel()
+                self.queue_panel.remove(key)
+                del self.tasks[key]
+        if self.tasks:
+            if not self.queue_panel.selection():
+                self.queue_panel.select(next(iter(self.tasks)), notify=False)
+            if len(self.tasks) == 1:
+                self.name_var.set(next(iter(self.tasks.values())).path.stem)
         else:
-            self.input_path_var.set(f"已选择 {len(filepaths)} 个文件")
+            self.name_var.set("")
+            self.activity.mascot.show_start()
+            self.set_notice("")
+        self.update_selection()
 
-        self.update_formats_and_output(filepaths[0], is_batch=(len(filepaths) > 1))
-
-        if not self.mascot_mgr.is_doing:
-            self.mascot_mgr.show_start()
-
-        # 拖入/选择闪光反馈
-        cfg = THEMES[self._current_theme]
-        if cfg["mode"] == "dark":
-            base = "gray17"
-            flash_c = "#2a6db5"
+    def render_task(self, task_id):
+        task = self.tasks[task_id]
+        kind = "normal"
+        if task.state == TaskState.FAILED:
+            detail = failure_message(task.detail)
+            kind = "error"
+        elif task.state == TaskState.DONE:
+            detail = "已完成"
+            kind = "success"
+        elif task.state in {TaskState.RUNNING, TaskState.CANCELLED}:
+            detail = task.state.value
         else:
-            base = cfg["frame_bg"]
-            flash_c = _adjust_color(cfg["btn_primary"], 30)
-        self.anim.flash_widget(self.drop_area, flash_c, base, flashes=2, duration=100)
+            detail = task.detection_note
+        self.queue_panel.rows[task_id].set_state(
+            target=format_label(task.target, task.source_type), detail=detail, kind=kind,
+            has_result=task.result is not None,
+        )
 
-    def on_input_change(self, event=None):
-        filepath = self.input_path_var.get()
-        if os.path.isfile(filepath):
-            self.current_input_files = [filepath]
-            self.update_formats_and_output(filepath, is_batch=False)
+    def update_selection(self):
+        sources = [self.tasks[key].source_type for key in self.queue_panel.selection()]
+        common = ()
+        if sources:
+            options = set.intersection(*(set(target_formats(source)) for source in sources))
+            common = tuple(fmt for fmt in target_formats(sources[0]) if fmt in options)
+        label_source = ".pdf" if sources and all(source in PRESENTATIONS | {".pdf"} for source in sources) else None
+        self.selection_formats = {format_label(fmt, label_source): fmt for fmt in common}
+        self.refresh_controls()
+
+    def show_row_actions(self, key, control):
+        if not self.is_running:
+            self.request_source_check(key)
+        self.row_actions.show(key, control)
+        self.sync_row_actions()
+
+    def sync_row_actions(self):
+        key = self.row_actions.key
+        if key is None:
+            return
+        task = self.tasks[key]
+        caps = self.row_pdf_capabilities(key)
+        actions = {}
+        if task.state == TaskState.FAILED and not self.is_running:
+            actions["重试此文件"] = lambda: self.start_conversion((key,))
+        if task.detail:
+            actions["复制错误"] = lambda: self.copy_error(task)
+        actions["查看详情…"] = lambda: self.show_details(key)
+        if task.result:
+            actions["在文件夹中显示"] = lambda: self._open_path(task.result, reveal=True)
+        if not self.is_running:
+            actions["移除此文件"] = lambda: self.remove_tasks((key,))
+        self.row_actions.sync(
+            {"contents": task.pdf_options.contents, "page_numbers": task.pdf_options.page_numbers},
+            {"contents": caps.contents_reason, "page_numbers": caps.page_numbers_reason},
+            actions,
+        )
+
+    def row_pdf_capabilities(self, key):
+        task = self.tasks[key]
+        if self.is_running:
+            return PdfCapabilities("转换中", "转换中")
+        pending = self.source_checks.get(key)
+        if pending and pending[1] != task.source_version:
+            return PdfCapabilities("正在重新识别源文件", "正在重新识别源文件")
+        if task.scan_error == "无法读取源文件":
+            return PdfCapabilities(task.scan_error, task.scan_error)
+        return pdf_capabilities(task.source_type, task.target, task.structure, scan_error=task.scan_error)
+
+    def set_row_pdf_option(self, key, option, enabled):
+        if self.is_running or key not in self.tasks:
+            return
+        task = self.tasks[key]
+        self.request_source_check(key)
+        caps = self.row_pdf_capabilities(key)
+        reason = caps.contents_reason if option == "contents" else caps.page_numbers_reason
+        if reason or getattr(task.pdf_options, option) == enabled:
+            self.sync_row_actions()
+            return
+        task.pdf_options = replace(task.pdf_options, **{option: enabled})
+        self.reset_task(key)
+        self.activity.mascot.show_start()
+        self.set_notice("")
+        self.refresh_controls()
+
+    def request_source_check(self, key, *, version=None):
+        task = self.tasks[key]
+        if version is None:
+            try:
+                version = source_stamp(task.path)
+            except OSError:
+                pass
+        changed = version != task.source_version
+        needs_headings = task.source_type in MARKDOWN and task.target == ".pdf" and task.structure is None
+        if not changed and (not needs_headings or task.scan_error):
+            return
+        pending = self.source_checks.get(key)
+        if pending:
+            if pending[1] == version:
+                return
+            pending[0].cancel()
+        future = self.source_reader.submit(inspect_source, task.path, task.source_type, changed)
+        self.source_checks[key] = future, version
+        if self.source_timer is None:
+            self.source_timer = self.root.after(60, self.poll_source_checks)
+
+    def poll_source_checks(self):
+        self.source_timer = None
+        if not self.is_running:
+            for key, (future, version) in tuple(self.source_checks.items()):
+                if not future.done():
+                    continue
+                del self.source_checks[key]
+                self.update_source_check(key, version, future)
+        if self.source_checks:
+            self.source_timer = self.root.after(60, self.poll_source_checks)
+
+    def update_source_check(self, key, version, future):
+        task = self.tasks[key]
+        changed = version != task.source_version
+        task.source_version = version
+        try:
+            detected, task.structure, task.scan_error = future.result()
+        except (OSError, RuntimeError, ValueError):
+            detected = task.structure = None
+            task.scan_error = "无法读取源文件"
+        if detected is not None:
+            task.detection_note = detected.note
+            if task.source_type != detected.extension:
+                task.source_type = detected.extension
+                formats = target_formats(task.source_type)
+                if task.target not in formats:
+                    task.target = recommended_format(task.source_type, formats) if formats else ""
+                task.pdf_options = PdfOptions()
+                self.queue_panel.rows[key].set_formats(
+                    {format_label(fmt, task.source_type): fmt for fmt in formats}
+                )
+        if changed:
+            if task.target == ".pdf" and self.row_pdf_capabilities(key).contents_reason:
+                task.pdf_options = replace(task.pdf_options, contents=False)
+            task.detection_note = task.scan_error or task.detection_note or "源文件已更新"
+            self.reset_task(key)
+            self.activity.mascot.show_start()
+            self.update_selection()
+        elif self.row_actions.key == key:
+            self.sync_row_actions()
+
+    def reset_task(self, key):
+        task = self.tasks[key]
+        task.state = TaskState.READY
+        task.result = None
+        task.detail = ""
+        self.render_task(key)
+
+    def apply_format(self, task_ids, target):
+        if self.is_running:
+            return
+        changed = False
+        for task_id in task_ids:
+            task = self.tasks[task_id]
+            if target != task.target and target in target_formats(task.source_type):
+                task.target = target
+                self.reset_task(task_id)
+                self.request_source_check(task_id)
+                changed = True
+        if changed:
+            self.activity.mascot.show_start()
+            self.set_notice("")
+        self.update_selection()
+
+    def update_output_preference(self):
+        save_config("output_mode", self.output_mode.get())
+        self.refresh_controls()
 
     def browse_output(self):
-        directory = filedialog.askdirectory(title="选择输出目录")
-        if directory:
-            self.output_path_var.set(directory)
+        previous = self.output_path_var.get().strip()
+        options = {"initialdir": previous} if previous and Path(previous).is_dir() else {}
+        folder = filedialog.askdirectory(parent=self.root, title="选择输出文件夹", **options)
+        if folder:
+            self.output_path_var.set(folder)
+            self.output_mode.set("指定文件夹")
+            save_config("output_directory", folder)
+            self.update_output_preference()
 
-    def on_filename_mode_change(self):
-        if self.filename_mode_var.get() == "custom":
-            self.custom_filename_entry.configure(state='normal')
-            if not self.custom_filename_var.get():
-                filepath = self.input_path_var.get()
-                if filepath:
-                    _, filename = os.path.split(filepath)
-                    clean_name = re.sub(r'@[^.]+', '', filename)
-                    name, _ = os.path.splitext(clean_name)
-                    self.custom_filename_var.set(name)
-        else:
-            self.custom_filename_var.set("")
-            self.custom_filename_entry.configure(state='disabled')
-
-    def update_formats_and_output(self, filepath, is_batch=False):
-        _, filename = os.path.split(filepath)
-        clean_name = re.sub(r'@[^.]+', '', filename)
-        _, ext = os.path.splitext(clean_name)
-        ext = ext.lower()
-
-        allowed_formats = CONVERSION_MAP.get(ext, [])
-        if allowed_formats:
-            self.format_combo.configure(values=allowed_formats)
-            self.target_format_var.set(allowed_formats[0])
-            # 打字机状态提示
-            self.anim.typewriter(self.status_var, f"就绪：识别到文件 ({ext})，可开始转换", delay_ms=20)
-            self.status_label.configure(text_color="#81C784" if self._current_theme != "午夜黑" else "#66BB6A")
-        else:
-            self.format_combo.configure(values=["暂不支持该格式"])
-            self.target_format_var.set("暂不支持该格式")
-            self.anim.typewriter(self.status_var, "警告：不支持的文件格式", delay_ms=30)
-            self.status_label.configure(text_color="#E57373")
-
-        if not self.output_path_var.get():
-            self.output_path_var.set(os.path.dirname(filepath))
-
-        name, _ = os.path.splitext(clean_name)
-        if is_batch:
-            self.filename_mode_var.set("keep")
-            self.custom_rb.configure(state='disabled')
-            self.custom_filename_entry.configure(state='disabled')
-            self.custom_filename_var.set("批量转换已锁定为原名")
-        else:
-            self.custom_rb.configure(state='normal')
-            if self.filename_mode_var.get() == "custom":
-                self.custom_filename_entry.configure(state='normal')
-            else:
-                self.custom_filename_entry.configure(state='disabled')
-            self.custom_filename_var.set(name)
-
-    # ─────────────────────────────────────────────
-    #  旧版呼吸灯（转换中状态标签用）
-    # ─────────────────────────────────────────────
-    def start_breathing(self):
-        self._is_breathing = True
-        # 停止按钮呼吸
-        self.anim.cancel('pulse')
-        self._breath_state = 0
-        self._breath_loop()
-
-    def _breath_loop(self):
-        if not self._is_breathing:
-            return
-        theme = self._current_theme
-        if theme == "午夜黑":
-            c1, c2 = "#1f538d", "gray90"
-        else:
-            c1, c2 = THEMES[theme]["btn_primary"], THEMES[theme]["text"]
-
-        if self._breath_state == 0:
-            self.status_label.configure(text_color=c1)
-            self._breath_state = 1
-        else:
-            self.status_label.configure(text_color=c2)
-            self._breath_state = 0
-
-        self._breathe_id = self.root.after(800, self._breath_loop)
-
-    def stop_breathing(self):
-        self._is_breathing = False
-        if hasattr(self, '_breathe_id'):
-            self.root.after_cancel(self._breathe_id)
-
-        theme = self._current_theme
-        cfg   = THEMES[theme]
-        self.status_label.configure(text_color=cfg['text'])
-
-        btn_primary = cfg['btn_primary']
-        glow_color  = _adjust_color(btn_primary, 30)
-        self.anim.start_pulse(self.convert_btn, btn_primary, glow_color, period_ms=2000)
-
-    # ─────────────────────────────────────────────
-    #  转换流程
-    # ─────────────────────────────────────────────
-    def start_conversion(self):
-        if not hasattr(self, 'current_input_files') or not self.current_input_files:
-            manual_file = self.input_path_var.get()
-            if os.path.isfile(manual_file):
-                self.current_input_files = [manual_file]
-            else:
-                self.anim.typewriter(self.status_var, "错误：请选择有效的输入文件！", delay_ms=18)
-                self.status_label.configure(text_color="#E57373")
-                return
-
-        output_dir = self.output_path_var.get()
-        target_ext = self.target_format_var.get()
-
-        if not os.path.isdir(output_dir):
-            self.anim.typewriter(self.status_var, "错误：请选择有效的输出目录！", delay_ms=18)
-            self.status_label.configure(text_color="#E57373")
-            return
-
-        if target_ext in ("暂不支持该格式", "请先选择源文件", ""):
-            self.anim.typewriter(self.status_var, "错误：无效的目标格式！", delay_ms=18)
-            self.status_label.configure(text_color="#E57373")
-            return
-
-        self.stop_requested.clear()
-        self.toggle_ui_state(disabled=True)
-        self.open_folder_btn.pack_forget()
-        self.convert_btn.configure(text="转 换 中 ...")
-        self.anim.typewriter(self.status_var, "正在转换中，请稍候...", delay_ms=22)
-
-        self.start_breathing()
-        self.mascot_mgr.start_doing()
-
-        total_files = len(self.current_input_files)
-        if total_files == 1:
-            self.progress_bar.configure(mode='indeterminate')
-            self.progress_bar.start()
-        else:
-            self.progress_bar.configure(mode='determinate')
-            self.progress_bar.set(0)
-
-        custom_name = self.custom_filename_var.get().strip()
-        use_custom = (self.filename_mode_var.get() == "custom" and custom_name)
-
-        thread = threading.Thread(
-            target=self._process_conversion_thread,
-            args=(self.current_input_files, output_dir, target_ext, custom_name, use_custom)
+    def refresh_controls(self):
+        idle = not self.is_running
+        reduced = self.reduced_motion.get()
+        self.import_panel.set_state(empty=not self.tasks, running=self.is_running, reduced=reduced)
+        self.activity.mascot.set_reduced_motion(reduced)
+        self.activity.set_running(
+            running=self.is_running, stopping=self.stop_requested.is_set(),
+            has_result=not self.is_running and self._output_location() is not None,
         )
-        thread.daemon = True
-        thread.start()
+        self.output.set_location(self.output_path_var.get() if self.output_mode.get() == "指定文件夹" else "")
+        self.output.control.configure(state="normal" if idle else "disabled")
+        self.advanced_button.configure(state="normal" if idle else "disabled")
+        for row in self.queue_panel.rows.values():
+            row.set_running(self.is_running)
 
-    def _process_conversion_thread(self, input_files, output_dir, target_ext, custom_name, use_custom):
-        success_count = 0
-        total = len(input_files)
-        errors = []
-        last_output = None
-        was_stopped = False
+        pending = [task.state for task in self.tasks.values() if task.state != TaskState.DONE]
+        title = "开始转换"
+        if self.is_running:
+            title = "转换中…"
+        elif self.tasks and not pending:
+            title = "再次转换"
+        elif pending and TaskState.READY not in pending:
+            title = "重试失败项" if TaskState.FAILED in pending else "继续转换"
+        self.activity.start.configure(text=title, state="normal" if idle and self.tasks else "disabled")
+        self.sync_row_actions()
 
-        if total > 1:
-            use_custom = False
-
-        image_exts = ['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tiff', '.ico', '.avif']
-        audio_video_exts = ['.mp3', '.wav', '.flac', '.aac', '.ogg', '.m4a', '.mp4', '.mkv', '.avi', '.mov',
-                            '.mflac', '.mflac0', '.mgg', '.mgg0', '.mggl', '.mgg1',
-                            '.qmcflac', '.qmcogg', '.qmc0', '.qmc2', '.qmc3', '.qmc4', '.qmc6', '.qmc8']
-        doc_exts = ['.pptx', '.ppt', '.docx', '.doc', '.pdf', '.md', '.markdown']
-
-        try:
-            for idx, input_file in enumerate(input_files):
-                if self.stop_requested.is_set():
-                    was_stopped = True
-                    break
-
-                if total > 1:
-                    pct = idx / total
-                    self.root.after(0, self.update_batch_progress, f"正在转换 ({idx+1}/{total}) - {int(pct*100)}%", pct)
-
-                _, filename = os.path.split(input_file)
-                clean_name = re.sub(r'@[^.]+', '', filename)
-                orig_name, _ = os.path.splitext(clean_name)
-                _, in_ext = os.path.splitext(clean_name)
-                in_ext = in_ext.lower()
-
-                name_to_use = custom_name if use_custom else orig_name
-                expected_output = os.path.join(output_dir, f"{name_to_use}{target_ext}")
-                final_output = get_unique_filename(expected_output)
-
-                if in_ext in image_exts:
-                    success, error_msg = convert_image(input_file, final_output)
-                elif in_ext in audio_video_exts:
-                    success, error_msg = convert_audio_video(input_file, final_output)
-                elif in_ext in doc_exts:
-                    success, error_msg = convert_document(input_file, final_output, format_enhance=self.format_enhance_var.get(), stop_event=self.stop_requested)
-                else:
-                    success = False
-                    error_msg = "未找到对应的转换引擎。"
-
-                if success:
-                    success_count += 1
-                    last_output = final_output
-                else:
-                    if self.stop_requested.is_set():
-                        # 清理生成了一半的文件
-                        if os.path.exists(final_output):
-                            try: os.remove(final_output)
-                            except: pass
-                        was_stopped = True
-                        break
-                    errors.append(f"{filename}: {error_msg}")
-
-            if not was_stopped and total > 1:
-                self.root.after(0, self.update_batch_progress, "转换收尾中...", 1.0)
-                import time
-                time.sleep(0.3)
-
-            self.root.after(0, self._on_conversion_complete, success_count, total, last_output, errors, was_stopped)
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            self.root.after(0, lambda: messagebox.showerror("严重错误", f"转换线程发生崩溃:\n{str(e)}"))
-            self.root.after(0, self._on_conversion_complete, success_count, total, last_output, errors, was_stopped)
-        finally:
-            self.root.after(0, self.toggle_ui_state, False)
-
-    def update_batch_progress(self, msg, val):
-        self.status_var.set(msg)
-        self.progress_bar.set(val)
-
-    def _on_conversion_complete(self, success_count, total, last_output, errors, was_stopped=False):
-        self.stop_breathing()
-        self.toggle_ui_state(disabled=False)
-        self.convert_btn.configure(text="再 次 转 换")
-
-        if was_stopped:
-            self.mascot_mgr.show_start()
-            self.anim.typewriter(self.status_var, f"转换已手动取消。完成 {success_count}/{total}", delay_ms=18)
-            self.status_label.configure(text_color="#FFB74D")
-            self.progress_bar.stop()
-            self.progress_bar.configure(mode='determinate')
-            self.progress_bar.set(success_count / total if total > 0 else 0)
+    def start_conversion(self, requested=None):
+        if self.is_running or not self.tasks:
             return
+        custom = ""
+        if len(self.tasks) == 1:
+            task = next(iter(self.tasks.values()))
+            custom = self.name_var.get().strip()
+            if custom in {".", ".."} or "/" in custom or "\\" in custom:
+                self.set_notice("请填写有效的文件名，或留空使用原名。", "error")
+                return
+            if custom == task.path.stem:
+                custom = ""
+        pending = tuple(key for key, task in self.tasks.items() if task.state != TaskState.DONE)
+        ids = tuple(key for key in requested if key in self.tasks) if requested is not None else (
+            pending or tuple(self.tasks)
+        )
+        if not ids:
+            return
+        try:
+            folder = self._output_folder()
+            image_settings, video_settings = self._read_adjustments(self.tasks[key] for key in ids)
+        except ValueError as error:
+            self.set_notice(str(error), "error")
+            return
+        self.row_actions.close()
+        self.run_ids = ids
+        self.tool_output = None
+        self.jobs_started = 0
+        self.jobs_finished = 0
+        jobs = tuple(
+            ConversionJob(
+                key, task.path, task.target, folder or task.path.parent,
+                task.pdf_options if task.target == ".pdf" else None,
+            )
+            for key, task in ((key, self.tasks[key]) for key in self.run_ids)
+        )
+        for key in self.run_ids:
+            self.reset_task(key)
+        self.stop_requested.clear()
+        self.is_running = True
+        self.activity.progress.set(0)
+        pulse = len(jobs) == 1 and not self.reduced_motion.get()
+        self.activity.progress.configure(mode="indeterminate" if pulse else "determinate")
+        if pulse:
+            self.activity.progress.start()
+        self.set_notice("正在启动转换…")
+        self.activity.mascot.start_doing()
+        self.refresh_controls()
+        threading.Thread(
+            target=self.process_jobs,
+            args=(jobs, custom, image_settings, video_settings),
+            daemon=True,
+        ).start()
+        self.root.after(60, self.poll_events)
 
-        if success_count > 0:
-            self.mascot_mgr.show_down()
-        else:
-            self.mascot_mgr.show_start()
+    def _read_adjustments(self, tasks):
+        def read(variable, title, kind, minimum, maximum):
+            text = variable.get().strip()
+            if not text:
+                return None
+            try:
+                value = kind(text)
+                if math.isfinite(value) and minimum <= value <= maximum:
+                    return value
+            except (ValueError, OverflowError):
+                pass
+            raise ValueError(f"请在高级选项中将{title}设为 {minimum}–{maximum}。")
 
-        if total == 1:
-            self.progress_bar.stop()
-            self.progress_bar.configure(mode='determinate')
+        image = video = None
+        adjust_image, adjust_video = self._adjustable_targets(tasks)
+        if adjust_image:
+            image = ImageSettings(
+                max_width=read(self.image_width, "图像宽度", int, 1, 16000),
+                quality=read(self.image_quality, "画质", int, 1, 100) or 90,
+                strip_exif=self.strip_exif.get(),
+            )
+        if adjust_video:
+            subtitle = self.subtitles.get().strip()
+            subtitles = Path(subtitle).expanduser().absolute() if subtitle else None
+            if subtitles is not None and not subtitles.is_file():
+                raise ValueError("请在视频选项中选择可读取的字幕文件。")
+            video = VideoSettings(
+                max_width=read(self.video_width, "视频宽度", int, 2, 8192),
+                crf=read(self.video_crf, "CRF", int, 0, 51),
+                gif_start=read(self.gif_start, "GIF 起点", float, 0, 86400),
+                gif_duration=read(self.gif_duration, "GIF 时长", float, .01, 86400),
+                subtitles=subtitles,
+            )
+        return image, video
 
-        self.progress_bar.set(1.0)
-        self.last_output_file = last_output
-
-        if success_count > 0:
-            if errors:
-                self.anim.typewriter(self.status_var, f"部分完成: 成功 {success_count}/{total}。有错误产生。", delay_ms=18)
-                self.status_label.configure(text_color="#FFB74D")
-                error_details = "\n".join(errors)
-                messagebox.showwarning("部分文件转换失败", f"部分文件转换失败，以下是详细错误日志：\n\n{error_details}")
-            else:
-                import sys
-                if sys.platform == 'darwin' and last_output and last_output.lower().endswith('.pdf'):
-                    self.anim.typewriter(self.status_var, "mika已经全部吃完啦！正在打开预览...", delay_ms=35)
-                    import subprocess
-                    subprocess.Popen(["open", last_output])
+    def process_jobs(self, jobs, custom_name, image_settings, video_settings):
+        try:
+            for job in jobs:
+                if self.stop_requested.is_set():
+                    break
+                self.events.put(("start", job.key, None))
+                try:
+                    options = {"pdf_options": job.pdf_options} if job.pdf_options is not None else {}
+                    result = convert_file(
+                        job.source, job.target, job.folder, custom_name=custom_name,
+                        stop_event=self.stop_requested, image_settings=image_settings,
+                        video_settings=video_settings, **options,
+                    )
+                except ConversionCancelled:
+                    break
+                except Exception as error:
+                    self.events.put(("failure", job.key, str(error)))
                 else:
-                    self.anim.typewriter(self.status_var, "mika已经全部吃完啦！", delay_ms=35)
-                self.status_label.configure(text_color="#81C784" if self._current_theme != "午夜黑" else "#66BB6A")
-            self.open_folder_btn.pack(side=tk.TOP, pady=10)
-        else:
-            self.progress_bar.set(0)
-            self.anim.typewriter(self.status_var, "所有文件转换失败，请查看弹窗日志。", delay_ms=18)
-            self.status_label.configure(text_color="#E57373")
-            error_details = "\n".join(errors) if errors else '未知错误'
-            messagebox.showerror("转换失败", f"转换失败，详细错误堆栈如下：\n\n{error_details}")
+                    self.events.put(("success", job.key, result))
+        finally:
+            self.events.put(("done", "", None))
 
-    def open_output_folder(self):
-        if hasattr(self, 'last_output_file') and self.last_output_file and os.path.exists(self.last_output_file):
-            path = os.path.normpath(self.last_output_file)
-            if os.path.isdir(path):
-                os.startfile(path)
+    def poll_events(self):
+        for _ in range(100):
+            try:
+                event, key, data = self.events.get_nowait()
+            except Empty:
+                break
+            if event == "done":
+                self.finish_jobs()
+                return
+            if event.startswith("tool_"):
+                self.finish_pdf_tool(event, data)
+                return
+            task = self.tasks[key]
+            if event == "start":
+                self.jobs_started += 1
+                task.state = TaskState.RUNNING
+                if not self.stop_requested.is_set():
+                    self.set_notice(f"正在转换 {self.jobs_started} / {len(self.run_ids)}")
+            elif event == "success":
+                task.state = TaskState.DONE
+                task.result = data
             else:
-                import subprocess
-                subprocess.Popen(f'explorer /select,"{path}"')
+                task.state = TaskState.FAILED
+                task.detail = data
+            self.render_task(key)
+            if event != "start" and len(self.run_ids) > 1:
+                self.jobs_finished += 1
+                self.activity.progress.set(self.jobs_finished / len(self.run_ids))
+        self.root.after(60, self.poll_events)
+
+    def request_stop(self):
+        if self.is_running:
+            self.stop_requested.set()
+            self.set_notice("正在取消转换…", "warning")
+            self.refresh_controls()
+
+    def finish_jobs(self):
+        self.is_running = False
+        cancelled = failed = 0
+        results = []
+        for key in self.run_ids:
+            task = self.tasks[key]
+            if task.state in {TaskState.RUNNING, TaskState.READY}:
+                task.state = TaskState.CANCELLED
+                self.render_task(key)
+            cancelled += task.state == TaskState.CANCELLED
+            failed += task.state == TaskState.FAILED
+            if task.result:
+                results.append(task.result)
+
+        self.activity.progress.stop()
+        self.activity.progress.configure(mode="determinate")
+        self.activity.progress.set((len(results) + failed) / len(self.run_ids))
+        if results and not failed and not cancelled and all(task.state != TaskState.FAILED for task in self.tasks.values()):
+            self.activity.mascot.show_down()
         else:
-            out_dir = self.output_path_var.get()
-            if out_dir and os.path.exists(out_dir):
-                os.startfile(out_dir)
+            self.activity.mascot.show_start()
+        parts = []
+        if results:
+            parts.append(f"{len(results)} 项已完成")
+        if failed:
+            parts.append(f"{failed} 项失败")
+        if cancelled:
+            parts.append(f"{cancelled} 项已取消")
+        kind = "warning" if cancelled or (results and failed) else "error" if failed else "success"
+        self.set_notice(" · ".join(parts), kind)
+        self.refresh_controls()
+
+    def copy_error(self, task):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(task.detail)
+
+    def show_details(self, key):
+        task = self.tasks[key]
+        source = task.source_type
+        lines = [f"{source[1:].upper()} → {format_label(task.target, source)} · {task.state.value}", str(task.path)]
+        if task.detection_note:
+            lines.append(task.detection_note)
+        if task.result:
+            lines.extend(["输出位置", str(task.result)])
+        if task.detail:
+            lines.append(task.detail)
+        dialog = ctk.CTkToplevel(self.root)
+        dialog.title(task.path.name)
+        theme = THEMES[self.theme]
+        dialog.configure(fg_color=theme.background)
+        dialog.geometry("550x320")
+        dialog.minsize(390, 240)
+        dialog.transient(self.root)
+        content = ctk.CTkTextbox(dialog, wrap="word", fg_color=SURFACE, text_color=INK, corner_radius=13)
+        content.pack(fill="both", expand=True, padx=16, pady=(16, 8))
+        content.insert("1.0", "\n\n".join(lines))
+        content.configure(state="disabled")
+        dialog.bind("<Escape>", lambda event: dialog.destroy())
+        actions = ctk.CTkFrame(dialog, fg_color="transparent")
+        actions.pack(pady=(0, 12))
+        if task.detail:
+            def copy_error():
+                self.copy_error(task)
+                copy_button.configure(text="已复制")
+
+            copy_button = button(actions, "复制错误", copy_error)
+            copy_button.pack(side="left", padx=(0, 8))
+        button(actions, "关闭", dialog.destroy, primary=True).pack(side="left")
+
+    def _output_location(self):
+        if self.tool_output is not None:
+            return self.tool_output
+        results = [task.result for task in self.tasks.values() if task.result is not None]
+        if not results:
+            return None
+        if len(results) == 1:
+            return results[0]
+        locations = {path.parent for path in results}
+        return next(iter(locations)) if len(locations) == 1 else None
+
+    def open_output(self):
+        location = self._output_location()
+        if not self.is_running and location is not None:
+            self._open_path(location, reveal=True)
+
+    def _open_path(self, result, *, reveal):
+        if not result.exists():
+            self.set_notice("输出文件已被移动或删除。", "warning")
+            return
+        try:
+            if sys.platform == "darwin":
+                select = reveal and (not result.is_dir() or is_package(result))
+                command = ["open", "-R", str(result)] if select else ["open", str(result)]
+                subprocess.Popen(command)
+            elif sys.platform == "win32":
+                os.startfile(str(result.parent if reveal and not result.is_dir() else result))
+            else:
+                subprocess.Popen(["xdg-open", str(result.parent if reveal and not result.is_dir() else result)])
+        except OSError as error:
+            self.set_notice(f"无法打开输出位置：{error}", "error")
 
 
-# ─────────────────────────────────────────────
-#  入口
-# ─────────────────────────────────────────────
+
 if __name__ == "__main__":
     import ctypes
     try:
@@ -1344,4 +1304,7 @@ hdiutil detach "{volume_path}" -force
             sys.exit(0)
         root.protocol("WM_DELETE_WINDOW", on_close)
 
-    root.mainloop()
+    try:
+        root.mainloop()
+    finally:
+        app.source_reader.shutdown(wait=False, cancel_futures=True)

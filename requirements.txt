@@ -1,6 +1,6 @@
-Pillow>=9.0.0
+Pillow>=9.1.0
 customtkinter>=5.2.2
-PyMuPDF>=1.23.0
+PyMuPDF>=1.24.3
 markdown>=3.5.0
 pdf2docx>=0.5.6
 pillow-avif-plugin
@@ -8,5 +8,8 @@ pillow-heif>=0.14.0
 pygments
 tkinterdnd2>=0.3.0
 playwright>=1.40.0
-
+latex2mathml>=3.77
+openpyxl>=3.1
 pyinstaller>=6.0.0
+olefile>=0.47
+comtypes>=1.2.0; sys_platform == "win32"

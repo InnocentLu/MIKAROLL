@@ -57,14 +57,24 @@ def _publish_output(staged, destination):
 def convert_file(
     source, target, output_dir, *, custom_name="", format_enhance=False, stop_event=None,
     add_toc=None, page_numbers=None, image_settings=None, video_settings=None, pdf_options=None,
+    advanced=None, expected_source=None,
 ):
     source = Path(source).absolute()
     if not (source.is_file() or is_package(source)):
         raise ValueError("源文件不存在或无法读取。")
     source_ext = detect_format(source).extension
+    if expected_source is not None and expected_source != source_ext:
+        raise ValueError("文件格式已变化，请重新导入。")
     if target not in target_formats(source_ext):
         raise ValueError(f"不支持从识别出的格式 {source_ext or '未知'} 转为 {target}。")
     check_cancelled(stop_event)
+
+    extra = {}
+    if advanced is not None:
+        from engines.advanced import conversion_settings
+        extra = conversion_settings(source_ext, target, advanced)
+        image_settings = extra.pop("image_settings", image_settings)
+        video_settings = extra.pop("video_settings", video_settings)
 
     require_contents = False
     if pdf_options is not None:
@@ -103,7 +113,7 @@ def convert_file(
         elif source_ext in {".csv", ".json"}:
             from engines.table_engine import convert_table
 
-            success, error = convert_table(source, staged, stop_event)
+            success, error = convert_table(source, staged, stop_event, **extra)
         else:
             from engines.doc_engine import convert_document
 
@@ -121,7 +131,7 @@ def convert_file(
                     pdf_arguments["page_numbers"] = page_numbers
             success, error = convert_document(
                 input_file, staged, format_enhance, stop_event, target_format=target, source_type=source_ext,
-                **pdf_arguments,
+                **pdf_arguments, **extra,
             )
 
         check_cancelled(stop_event)

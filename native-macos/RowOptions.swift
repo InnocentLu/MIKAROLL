@@ -58,15 +58,39 @@ struct RowOptionsButton: View {
     }
 }
 
-private struct RowOptionsPanel: View {
+struct RowOptionsPanel: View {
     @ObservedObject var model: WorkbenchModel
     let id: String
     let close: () -> Void
     @Environment(\.colorScheme) private var scheme
+    private var item: QueueItem? { model.items.first { $0.id == id } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let item = model.items.first(where: { $0.id == id }) {
+            if let item {
+                if !item.controls.isEmpty {
+                    HStack {
+                        Text("转换设置").fontWeight(.semibold)
+                        Spacer()
+                        Button("恢复默认") { model.edit(id, advanced: [:]) }
+                            .foregroundStyle(.tint)
+                            .disabled(item.advanced.isEmpty)
+                    }
+                    ForEach(item.controls) { control in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(control.title).font(.callout).foregroundStyle(.secondary)
+                            Picker(control.title, selection: selection(control, target: item.target)) {
+                                ForEach(control.labels.indices, id: \.self) { index in
+                                    Text(control.labels[index]).tag(index)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                        }
+                        .padding(.vertical, 3)
+                    }
+                    Divider()
+                }
                 if item.target == ".pdf" {
                     option("添加可点击目录", item.source.contentsReason, item.contents) {
                         model.edit(id, contents: $0)
@@ -75,6 +99,22 @@ private struct RowOptionsPanel: View {
                         model.edit(id, pages: $0)
                     }
                     Divider()
+                }
+                if let hint = item.source.repairHint {
+                    if item.repairing {
+                        Text(hint).font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Button {
+                            close()
+                            model.edit(id, target: "repair")
+                        } label: {
+                            Label("改为修复副本", systemImage: "wrench.and.screwdriver")
+                                .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .help(hint)
+                    }
                 }
                 if let output = item.output {
                     Button {
@@ -99,9 +139,18 @@ private struct RowOptionsPanel: View {
         }
         .buttonStyle(.plain)
         .tint(model.theme.accent(scheme))
-        .frame(width: 184)
+        .frame(width: item?.controls.isEmpty == false ? 244 : 184)
         .padding(12)
         .contentShape(Rectangle())
+    }
+
+    private func selection(_ control: ConversionControl, target: String) -> Binding<Int> {
+        Binding(get: { item?.advanced[control.id] ?? control.defaultIndex }, set: { value in
+            guard let item, item.target == target, control.labels.indices.contains(value) else { return }
+            var updated = item.advanced
+            updated[control.id] = value == control.defaultIndex ? nil : value
+            if updated != item.advanced { model.edit(id, advanced: updated) }
+        })
     }
 
     private func option(_ title: String, _ reason: String, _ checked: Bool,

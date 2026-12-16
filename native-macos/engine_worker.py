@@ -10,6 +10,8 @@ from threading import Event
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from engines.detection import detect_format
+from engines.advanced import controls
+from engines.repair import REPAIR_HINTS, repair_copy
 from engines.formats import MARKDOWN, format_label, is_package, recommended_format, target_formats
 from engines.pdf_options import PdfOptions, pdf_capabilities
 from utils.helpers import ConversionCancelled, check_cancelled
@@ -76,8 +78,14 @@ def scan(request, stop):
             except (OSError, RuntimeError, ValueError):
                 scan_error = "无法检查文档标题"
         caps = pdf_capabilities(detected.extension, ".pdf", structure, scan_error=scan_error)
+        formats = [dict(id=target, label=format_label(target, detected.extension),
+                        controls=[option.describe() for option in controls(detected.extension, target)])
+                   for target in choices]
+        repair_hint = REPAIR_HINTS.get(detected.extension)
+        if repair_hint:
+            formats.append(dict(id="repair", label="修复副本", controls=[]))
         tasks.append(dict(id=key, path=str(path), name=path.name, source=detected.extension, note=detected.note,
-                          formats=[dict(id=target, label=format_label(target, detected.extension)) for target in choices],
+                          formats=formats, repairHint=repair_hint,
                           target=recommended_format(detected.extension, choices),
                           contentsReason=caps.contents_reason, pageNumbersReason=caps.page_numbers_reason))
         existing.add(key)
@@ -94,9 +102,15 @@ def convert(request, stop):
     if not folder.is_dir():
         raise ValueError("输出文件夹不存在或无法读取。")
     target = request["target"]
+    if target == "repair":
+        if request.get("advanced") or request.get("contents") or request.get("pageNumbers"):
+            raise ValueError("修复任务不能同时转换格式。")
+        result, detail = repair_copy(source, folder, stop, expected_source=request["source"])
+        return dict(output=str(result), detail=detail)
     extras = PdfOptions(contents=request.get("contents") is True,
                         page_numbers=request.get("pageNumbers") is True) if target == ".pdf" else None
-    result = convert_file(source, target, folder, pdf_options=extras, stop_event=stop)
+    result = convert_file(source, target, folder, pdf_options=extras, stop_event=stop,
+                          advanced=request.get("advanced"), expected_source=request.get("source"))
     return dict(output=str(result))
 
 

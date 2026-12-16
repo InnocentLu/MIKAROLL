@@ -21,12 +21,21 @@ _AUDIO_OPTIONS = {
 
 def _ffmpeg_options(target, settings, subtitle_file):
     if target in AUDIO_TARGETS:
-        return ["-map", "0:a:0", "-vn", *_AUDIO_OPTIONS[target]]
+        audio = _AUDIO_OPTIONS[target].copy()
+        if settings.audio_bitrate:
+            flag = "-q:a" if target == ".mp3" else "-b:a"
+            index = audio.index(flag)
+            audio[index:index+2] = ["-b:a", f"{settings.audio_bitrate}k"]
+        if settings.channels:
+            audio += ["-ac", str(settings.channels)]
+        if settings.sample_rate:
+            audio += ["-ar", str(settings.sample_rate)]
+        return ["-map", "0:a:0", "-vn", *audio]
 
     video = ["-map", "0:V:0"]
     if target == ".gif":
         width = settings.max_width or 640
-        palette = f"fps=12,scale=w='min({width},iw)':h=-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse"
+        palette = f"fps={settings.gif_fps},scale=w='min({width},iw)':h=-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse"
         return [*video, "-an", "-filter_complex_threads", "1", "-vf", palette, "-loop", "0"]
 
     filters = []
@@ -35,7 +44,8 @@ def _ffmpeg_options(target, settings, subtitle_file):
     if subtitle_file:
         filters.append(f"subtitles={subtitle_file}")
     filters.append("pad=ceil(iw/2)*2:ceil(ih/2)*2")
-    video += ["-map", "0:a:0?", "-vf", ",".join(filters), "-pix_fmt", "yuv420p"]
+    video += ["-an"] if settings.mute else ["-map", "0:a:0?"]
+    video += ["-vf", ",".join(filters), "-pix_fmt", "yuv420p"]
     if target == ".webm":
         return [*video, "-c:v", "libvpx-vp9", "-crf", str(31 if settings.crf is None else settings.crf), "-b:v", "0", "-c:a", "libopus"]
     if target == ".avi":
@@ -97,6 +107,13 @@ def convert_audio_video(input_path, output_path, stop_event=None, *, source_type
                 *_ffmpeg_options(target, settings, subtitle), str(output_path),
             ], stop_event, cwd=temp)
             require_command_success(result, "FFmpeg")
+            if target == ".gif":
+                from PIL import Image
+                try:
+                    with Image.open(output_path) as gif:
+                        gif.load()
+                except OSError as error:
+                    raise ValueError("没有生成有效的 GIF，请检查截取起点是否超过视频时长。") from error
         return True, None
     except Exception as error:
         return False, str(error)

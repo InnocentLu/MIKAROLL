@@ -146,7 +146,7 @@ struct Workbench: View {
                         .controlSize(.large)
                         .disabled(model.stopping)
                 } else {
-                    Button("开始转换", action: model.start)
+                    Button(model.startTitle, action: model.start)
                         .keyboardShortcut(.return, modifiers: .command)
                         .buttonStyle(ConvertButtonStyle(fill: model.theme.fill))
                         .disabled(model.items.isEmpty)
@@ -165,7 +165,10 @@ struct Workbench: View {
                     Text(error).lineLimit(2).font(.caption).foregroundStyle(.red)
                         .help(error)
                 } else if item.output != nil {
-                    Text("已完成").font(.caption).foregroundStyle(.secondary)
+                    Text(item.detail ?? "已完成").font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(2).help(item.detail ?? "已完成")
+                } else if item.repairing, let hint = item.source.repairHint {
+                    Text(hint).font(.caption).foregroundStyle(.secondary).lineLimit(2).help(hint)
                 } else if !item.source.note.isEmpty {
                     Text(item.source.note).lineLimit(1).font(.caption).foregroundStyle(.secondary)
                 }

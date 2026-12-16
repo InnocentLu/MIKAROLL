@@ -203,7 +203,16 @@ final class NativeApp: NSObject, NSApplicationDelegate {
                 try assertStep(nestedCount == 1 && model.reception == nil, "文件夹或减少动态失败")
                 model.items.removeLast()
                 model.outputFolder = output
-                model.edit(model.items[1].id, target: ".jpg")
+                let imageID = model.items[1].id
+                try assertStep(model.items[1].controls.contains { $0.id == "quality" && $0.labels.contains("无损") },
+                               "未收到 WebP 无损选项")
+                model.edit(imageID, advanced: ["quality": 3])
+                model.edit(imageID, target: ".jpg")
+                try assertStep(model.items[1].advanced.isEmpty && !model.items[1].controls.contains {
+                    $0.labels.contains("无损")
+                }, "切换格式后仍使用旧设置")
+                model.edit(imageID, advanced: ["quality": 2, "matte": 1])
+                try assertStep(model.items[0].advanced.isEmpty, "图片设置影响了文档")
                 await model.runConversion()
                 try assertStep(model.items.allSatisfy { $0.output != nil }, model.notice)
                 await pause(240)
@@ -213,6 +222,36 @@ final class NativeApp: NSObject, NSApplicationDelegate {
                 try assertStep(model.items.isEmpty && model.notice.isEmpty && !model.done,
                                "清空队列后没有恢复导入画面")
                 print("PASS source workbench: batch, duplicate rejection, recursive import, reduced motion, PDF and JPG")
+                let samples = output.appendingPathComponent("修复测试-" + UUID().uuidString)
+                try FileManager.default.createDirectory(at: samples, withIntermediateDirectories: true)
+                let invalid = samples.appendingPathComponent("数据缺失.png")
+                let partial = samples.appendingPathComponent("缺少结束块.png")
+                let csv = samples.appendingPathComponent("表格.csv")
+                let original = try Data(contentsOf: photo)
+                try original.prefix(18).write(to: invalid)
+                try original.dropLast(12).write(to: partial)
+                try Data("名称;大小\n图片;42\n".utf8).write(to: csv)
+                let added = await model.load([invalid, partial, csv])
+                try assertStep(added == 3, "混合修复导入失败")
+                for row in model.items.prefix(2) {
+                    try assertStep(row.source.repairHint != nil, "修复提示缺失")
+                    model.edit(row.id, target: "repair")
+                }
+                model.edit(model.items[2].id, target: ".json", advanced: ["delimiter": 1])
+                try assertStep(model.startTitle == "开始处理", "混合任务提示错误")
+                await model.runConversion()
+                guard let restored = model.items[1].output, let table = model.items[2].output else {
+                    throw EngineError(detail: "批处理失败后未继续：\(model.items.compactMap(\.error))")
+                }
+                let data = try Data(contentsOf: restored)
+                let sourceData = try Data(contentsOf: partial)
+                let records = try JSONDecoder().decode([[String: String]].self, from: Data(contentsOf: table))
+                try assertStep(model.items[0].error != nil && model.items[0].output == nil &&
+                               data == original && sourceData == original.dropLast(12) &&
+                               records == [["名称": "图片", "大小": "42"]], "副本或表格内容校验失败")
+                await pause(240)
+                try snapshot("混合修复.png")
+                print("PASS advanced settings, rejected damaged data, PNG recovery and CSV conversion")
             }
             NSApp.terminate(nil)
         } catch {

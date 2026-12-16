@@ -8,7 +8,33 @@
 
 在同一个「⋯」面板中可连续勾选或取消目录和页码。设置立即生效，只影响当前文件。鼠标移出按钮和面板后自动收起，也可以按 Esc 关闭。
 
-原生窗口实现首页转换流程。原 Tk 版继续提供全套工具，包括高级图像与视频参数、PDF 合并提取和批量统一格式等。本次原生实产验证覆盖 Markdown→PDF 和 PNG→JPG，其余组合依赖现有引擎与本机软件。
+## 逐文件设置
+
+每行只显示适用的设置。直接开始使用引擎默认值。「恢复默认」只清除本行自定义的转换参数。切换目标时，媒体、表格和分辨率选项会重置。修改已完成行的参数会让该行重新进入待处理状态，旧输出仍保留。
+
+| 任务 | 可用设置 |
+| --- | --- |
+| 图片转图片 | 除 ICO 外可限制最大宽度，等比缩小。JPG、WebP、AVIF、HEIC 可选质量，WebP 另有无损编码。转 JPG 或 BMP 时可为透明区域选白底或黑底，转 PNG 可移除 EXIF |
+| 视频转视频 | 限制最大宽度、静音。除 AVI 外可调编码质量。GIF 转视频没有声音选项 |
+| 视频转 GIF | 最大宽度、每秒帧数、起始秒数、截取时长 |
+| 音频转换或视频提取音频 | 单声道、立体声或自动。除 Opus 外可选采样率，MP3、M4A、AAC、Opus 可选码率。需要 FFmpeg |
+| PDF 或演示文稿导出图片 | 96、144、300 DPI。分页默认 300 DPI，长图默认 144 DPI |
+| CSV 转 XLSX 或 JSON | UTF-8、GB18030 或带字节序标记的 UTF-16。按原文件选择逗号、分号或制表符 |
+| XLSX 或 JSON 转 CSV | 选择输出分隔符。多工作表各生成一个 CSV |
+
+无损编码只保证编码环节不主动降低画质，缩小图片仍会减少像素。移除 EXIF 不保证清除全部元数据。原 Tk 入口仍提供 PDF 合并提取、批量统一格式、字幕压制等工具。
+
+参数设计参考了 [macOS「预览」的按格式导出选项](https://support.apple.com/guide/preview/convert-image-file-types-prvw1012/mac)和 [HandBrake 的质量控制](https://handbrake.fr/docs/en/latest/workflow/adjust-quality.html)。上面的档位是 MikaRoll 自己的预设，具体映射见 [advanced.py](../engines/advanced.py)。
+
+## 修复副本
+
+通过目标格式下拉框的「修复副本」或行尾「⋯ → 改为修复副本」选择。它不会随导入自动运行。正常文件或不符合条件的损坏会显示原因，不生成副本。单项失败不会阻断后续任务。
+
+- **PDF** 尝试保存 PyMuPDF 打开时重建的索引，重新读取并逐页试渲染。只处理可恢复的未加密文档，检测到签名标志时停止。能够打开不能证明原文完整，请检查页数与内容。
+- **静态 PNG** 仅补齐缺失或截断的 IEND 结束块，校验数据块并重新解码。像素数据截断、校验错误及动画 PNG 不在支持范围。
+- **PCM WAV** 限标准 44 字节头、单一数据块、16/24/32 位单声道或双声道。修正长度并保留完整音频帧，结果可能短于预期。无法判断数据边界时停止。
+
+结构检查参考 [PyMuPDF 文档](https://pymupdf.readthedocs.io/en/latest/document.html)、[W3C PNG 规范](https://www.w3.org/TR/png-3/)和 [Microsoft RIFF 格式说明](https://learn.microsoft.com/en-us/windows/win32/xaudio2/resource-interchange-file-format--riff-)。
 
 ## 访达验收
 

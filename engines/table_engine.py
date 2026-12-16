@@ -41,12 +41,12 @@ def _write_xlsx(reader, output, stop_event):
         workbook.close()
 
 
-def convert_table(source, output, stop_event=None):
+def convert_table(source, output, stop_event=None, *, encoding="utf-8-sig", delimiter=","):
     try:
         source, output = Path(source), Path(output)
         if source.suffix.lower() == ".csv":
-            with source.open(encoding="utf-8-sig", newline="") as stream:
-                reader = csv.reader(stream, strict=True)
+            with source.open(encoding=encoding, newline="") as stream:
+                reader = csv.reader(stream, strict=True, delimiter=delimiter)
                 if output.suffix.lower() == ".xlsx":
                     _write_xlsx(reader, output, stop_event)
                 else:
@@ -68,7 +68,7 @@ def convert_table(source, output, stop_event=None):
                 raise ValueError("JSON 必须是包含至少一行的对象数组。")
             names = _headers(list(rows[0]))
             with output.open("w", encoding="utf-8-sig", newline="") as stream:
-                writer = csv.DictWriter(stream, fieldnames=names)
+                writer = csv.DictWriter(stream, fieldnames=names, delimiter=delimiter)
                 writer.writeheader()
                 for row in rows:
                     check_cancelled(stop_event)
@@ -76,11 +76,13 @@ def convert_table(source, output, stop_event=None):
                         raise ValueError("每个 JSON 对象必须含有相同字段，字段值须为标量。")
                     writer.writerow(row)
         return True, None
+    except UnicodeError:
+        return False, "文件编码不匹配，请检查原文件或在 CSV 选项中更改读取编码。"
     except Exception as error:
         return False, str(error)
 
 
-def convert_xlsx_to_csv(source, output, stop_event=None):
+def convert_xlsx_to_csv(source, output, stop_event=None, *, delimiter=","):
     from openpyxl import load_workbook
 
     values = load_workbook(source, read_only=True, data_only=True)
@@ -100,7 +102,7 @@ def convert_xlsx_to_csv(source, output, stop_event=None):
                 target = output / f"{number:02d}_{clean}.csv" if multiple else output
                 with target.open("w", encoding="utf-8-sig", newline="") as stream:
                     stream.write("")  # Write the UTF-8 BOM for empty worksheets as well.
-                    writer = csv.writer(stream)
+                    writer = csv.writer(stream, delimiter=delimiter)
                     for value_row, formula_row in zip_longest(
                         sheet.iter_rows(values_only=True), formulas[name].iter_rows(), fillvalue=(),
                     ):

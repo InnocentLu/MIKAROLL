@@ -33,7 +33,7 @@ def _prepare_frame(frame, target, settings):
     if target in {".jpg", ".bmp"}:
         if "A" in image.getbands() or "transparency" in image.info:
             rgba = image.convert("RGBA")
-            background = Image.new("RGB", image.size, "white")
+            background = Image.new("RGB", image.size, settings.matte)
             background.paste(rgba, mask=rgba.getchannel("A"))
             return background
         if image.mode not in {"RGB", "L"}:
@@ -92,6 +92,8 @@ def convert_image(input_path, output_path, stop_event=None, *, source_type=None,
                 options["icc_profile"] = profile
             if target in {".jpg", ".webp", ".avif", ".heic"}:
                 options["quality"] = settings.quality
+            if target == ".webp" and settings.lossless:
+                options.update(lossless=True, exact=True)
             if getattr(source, "n_frames", 1) > 1:
                 if target in {".gif", ".webp", ".png", ".tiff", ".avif", ".heic"}:
                     frames, durations = [], []

@@ -1,8 +1,16 @@
 import Foundation
 
+struct ConversionControl: Codable, Identifiable, Hashable {
+    let id: String
+    let title: String
+    let labels: [String]
+    let defaultIndex: Int
+}
+
 struct FormatChoice: Codable, Identifiable, Hashable {
     let id: String
     let label: String
+    let controls: [ConversionControl]
 }
 
 struct ScanRow: Codable, Identifiable {
@@ -15,6 +23,7 @@ struct ScanRow: Codable, Identifiable {
     let target: String
     let contentsReason: String
     let pageNumbersReason: String
+    let repairHint: String?
 }
 
 struct ScanWarnings: Codable {
@@ -38,12 +47,15 @@ struct BridgeRequest: Encodable {
     var target: String? = nil
     var contents: Bool? = nil
     var pageNumbers: Bool? = nil
+    var source: String? = nil
+    var advanced: [String: Int]? = nil
 }
 
 struct BridgeReply: Decodable {
     var rows: [ScanRow]?
     var warnings: ScanWarnings?
     var output: String?
+    var detail: String?
     var error: String?
     var cancelled: Bool?
 }

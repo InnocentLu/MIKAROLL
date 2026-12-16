@@ -231,7 +231,7 @@ def _windows_office(source, output, native_type):
         CoUninitialize()
 
 
-def _write_pdf_derivative(source, output, target, stop_event):
+def _write_pdf_derivative(source, output, target, stop_event, dpi=None):
     import pymupdf
 
     with pymupdf.open(source) as document:
@@ -260,23 +260,24 @@ def _write_pdf_derivative(source, output, target, stop_event):
             if not found_text:
                 raise ValueError("PDF 没有可提取的文本。扫描件需要先进行 OCR。")
         elif target == ".long.png":
-            _write_long_image(document, output, stop_event)
+            _write_long_image(document, output, stop_event, dpi or 144)
         else:
+            dpi = dpi or 300
             output.mkdir()
             digits = max(2, len(str(document.page_count)))
             for index, page in enumerate(document, 1):
                 check_cancelled(stop_event)
-                if (page.rect * (300 / 72)).irect.get_area() > 100_000_000:
-                    raise ValueError("PDF 页面过大，无法以 300 DPI 导出。")
-                pixmap = page.get_pixmap(dpi=300, colorspace=pymupdf.csRGB)
+                if (page.rect * (dpi / 72)).irect.get_area() > 100_000_000:
+                    raise ValueError(f"PDF 页面过大，无法以 {dpi} DPI 导出。")
+                pixmap = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csRGB)
                 pixmap.save(output / f"第{index:0{digits}d}页{target}")
 
 
-def _write_long_image(document, output, stop_event):
+def _write_long_image(document, output, stop_event, dpi=144):
     from PIL import Image
     import pymupdf
 
-    dimensions = [(page.rect * 2).irect for page in document]
+    dimensions = [(page.rect * (dpi / 72)).irect for page in document]
     width = max(rect.width for rect in dimensions)
     height = sum(rect.height for rect in dimensions)
     if width * height > 100_000_000:
@@ -285,11 +286,11 @@ def _write_long_image(document, output, stop_event):
         top = 0
         for page in document:
             check_cancelled(stop_event)
-            pixmap = page.get_pixmap(dpi=144, colorspace=pymupdf.csRGB)
+            pixmap = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csRGB)
             with Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples) as frame:
                 image.paste(frame, ((width - frame.width) // 2, top))
                 top += frame.height
-        image.save(output, dpi=(144, 144))
+        image.save(output, dpi=(dpi, dpi))
 
 
 def _pandoc_convert(source, output, target, temp, stop_event):
@@ -353,6 +354,7 @@ def _pandoc_convert(source, output, target, temp, stop_event):
 def convert_document(
     input_path, output_path, format_enhance=False, stop_event=None, *,
     target_format=None, source_type=None, add_toc=None, page_numbers=None, require_contents=False,
+    dpi=None, delimiter=",",
 ):
     try:
         source, output = Path(input_path).absolute(), Path(output_path).absolute()
@@ -372,7 +374,7 @@ def convert_document(
                 if target in {*PAGE_IMAGES, ".docx"}:
                     intermediate = temp / "slides.pdf"
                     _office_convert(source, intermediate, ".key", temp, stop_event)
-                    _write_pdf_derivative(intermediate, output, target, stop_event)
+                    _write_pdf_derivative(intermediate, output, target, stop_event, dpi)
                 else:
                     _office_convert(source, output, ".key", temp, stop_event)
             elif source_ext in WORD_DOCUMENTS:
@@ -388,11 +390,11 @@ def convert_document(
                 if source_ext == ".xlsx" and target == ".csv":
                     from engines.table_engine import convert_xlsx_to_csv
 
-                    convert_xlsx_to_csv(source, output, stop_event)
+                    convert_xlsx_to_csv(source, output, stop_event, delimiter=delimiter)
                 else:
                     _office_convert(source, output, ".numbers", temp, stop_event)
             elif source_ext == ".pdf":
-                _write_pdf_derivative(source, output, target, stop_event)
+                _write_pdf_derivative(source, output, target, stop_event, dpi)
             elif source_ext == ".epub":
                 from engines.ebook_engine import convert_epub
 

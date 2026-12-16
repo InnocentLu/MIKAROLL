@@ -7,6 +7,12 @@ struct QueueItem: Identifiable {
     var target: String
     var contents = false
     var pageNumbers = false
+    var advanced: [String: Int] = [:]
+    var controls: [ConversionControl] {
+        source.formats.first(where: { $0.id == target })?.controls ?? []
+    }
+    var detail: String?
+    var repairing: Bool { target == "repair" }
     var output: URL?
     var error: String?
     var id: String { source.id }
@@ -62,6 +68,12 @@ final class WorkbenchModel: ObservableObject {
     private let preferences: UserDefaults?
 
     var busy: Bool { running || scanning }
+    var startTitle: String {
+        let pending = items.filter { $0.output == nil }
+        let batch = pending.isEmpty ? items : pending
+        guard batch.contains(where: \.repairing) else { return "开始转换" }
+        return batch.allSatisfy(\.repairing) ? "开始修复" : "开始处理"
+    }
 
     init(root: URL, preferences: UserDefaults? = nil) {
         self.root = root
@@ -194,15 +206,18 @@ final class WorkbenchModel: ObservableObject {
             if stopping { break }
             let item = items[index]
             let folder = outputFolder ?? URL(fileURLWithPath: item.source.path).deletingLastPathComponent()
-            notice = "正在转换 \(item.source.name)"
+            notice = (item.repairing ? "正在修复 " : "正在转换 ") + item.source.name
             items[index].error = nil
+            items[index].detail = nil
             do {
                 let reply = try await engine.execute(.init(operation: "convert", path: item.source.path,
                     folder: folder.path, target: item.target,
                     contents: item.target == ".pdf" && item.contents,
-                    pageNumbers: item.target == ".pdf" && item.pageNumbers))
+                    pageNumbers: item.target == ".pdf" && item.pageNumbers,
+                    source: item.source.source, advanced: item.advanced))
                 guard let output = reply.output else { throw EngineError(detail: "缺少输出文件位置。") }
                 items[index].output = URL(fileURLWithPath: output)
+                items[index].detail = reply.detail
                 successful += 1
             } catch is CancellationError {
                 break
@@ -220,12 +235,18 @@ final class WorkbenchModel: ObservableObject {
         finishQuit()
     }
 
-    func edit(_ id: String, target: String? = nil, contents: Bool? = nil, pages: Bool? = nil) {
+    func edit(_ id: String, target: String? = nil, contents: Bool? = nil, pages: Bool? = nil,
+              advanced: [String: Int]? = nil) {
         guard !busy, let i = items.firstIndex(where: { $0.id == id }) else { return }
-        if let target { items[i].target = target }
+        if let target, target != items[i].target {
+            items[i].target = target
+            items[i].advanced = [:]
+        }
+        if let advanced { items[i].advanced = advanced }
         if let contents { items[i].contents = contents }
         if let pages { items[i].pageNumbers = pages }
         items[i].output = nil
+        items[i].detail = nil
         items[i].error = nil
         done = false
     }

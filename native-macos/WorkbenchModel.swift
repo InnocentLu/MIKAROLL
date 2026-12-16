@@ -188,7 +188,7 @@ final class WorkbenchModel: ObservableObject {
         engine.cancel()
     }
 
-    func runConversion() async {
+    func runConversion(reveal: ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) }) async {
         guard !busy, !items.isEmpty else { return }
         let pending = items.indices.filter { items[$0].output == nil }
         let batch = pending.isEmpty ? Array(items.indices) : pending
@@ -200,7 +200,7 @@ final class WorkbenchModel: ObservableObject {
         done = false
         progress = 0
         total = batch.count
-        var successful = 0
+        var outputs: [URL] = []
         var failed = 0
         for index in batch {
             if stopping { break }
@@ -216,10 +216,12 @@ final class WorkbenchModel: ObservableObject {
                     pageNumbers: item.target == ".pdf" && item.pageNumbers,
                     source: item.source.source, advanced: item.advanced))
                 guard let output = reply.output else { throw EngineError(detail: "缺少输出文件位置。") }
-                items[index].output = URL(fileURLWithPath: output)
+                let result = URL(fileURLWithPath: output)
+                items[index].output = result
                 items[index].detail = reply.detail
-                successful += 1
+                outputs.append(result)
             } catch is CancellationError {
+                stopping = true
                 break
             } catch {
                 items[index].output = nil
@@ -228,10 +230,14 @@ final class WorkbenchModel: ObservableObject {
             }
             progress += 1
         }
-        notice = stopping ? "已停止 · 已完成 \(successful) 项" : "已完成 \(successful) 项 · 失败 \(failed) 项"
-        done = successful > 0 && failed == 0 && !stopping
+        notice = stopping ? "已停止 · 已完成 \(outputs.count) 项" : "已完成 \(outputs.count) 项 · 失败 \(failed) 项"
+        done = !outputs.isEmpty && failed == 0 && !stopping
+        let shouldReveal = !stopping && !quitPending && !outputs.isEmpty
         running = false
         stopping = false
+        // A single Finder request preserves multi-selection, including numbered
+        // files and folders returned by the engine for this batch only.
+        if shouldReveal { reveal(outputs) }
         finishQuit()
     }
 

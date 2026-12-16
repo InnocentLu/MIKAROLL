@@ -93,7 +93,7 @@ final class NativeApp: NSObject, NSApplicationDelegate {
                 try mark("ready")
                 await pause(300)
                 try mark("convert")
-                await model.runConversion()
+                await model.runConversion { _ in } // Keep Finder out of benchmarks.
                 try assertStep(model.items[0].output != nil, model.items[0].error ?? model.notice)
                 try mark("complete")
                 await pause(2300)
@@ -213,8 +213,10 @@ final class NativeApp: NSObject, NSApplicationDelegate {
                 }, "切换格式后仍使用旧设置")
                 model.edit(imageID, advanced: ["quality": 2, "matte": 1])
                 try assertStep(model.items[0].advanced.isEmpty, "图片设置影响了文档")
-                await model.runConversion()
+                var reveals: [[URL]] = []
+                await model.runConversion { reveals.append($0) }
                 try assertStep(model.items.allSatisfy { $0.output != nil }, model.notice)
+                try assertStep(reveals == [model.items.compactMap(\.output)], "批量结果未一次选中")
                 await pause(240)
                 try snapshot("原生实际产物.png")
                 for item in model.items { print("OUTPUT \(item.output!.lastPathComponent)") }
@@ -239,10 +241,12 @@ final class NativeApp: NSObject, NSApplicationDelegate {
                 }
                 model.edit(model.items[2].id, target: ".json", advanced: ["delimiter": 1])
                 try assertStep(model.startTitle == "开始处理", "混合任务提示错误")
-                await model.runConversion()
+                reveals.removeAll()
+                await model.runConversion { reveals.append($0) }
                 guard let restored = model.items[1].output, let table = model.items[2].output else {
                     throw EngineError(detail: "批处理失败后未继续：\(model.items.compactMap(\.error))")
                 }
+                try assertStep(reveals == [[restored, table]], "部分失败时应只定位本轮成功结果")
                 let data = try Data(contentsOf: restored)
                 let sourceData = try Data(contentsOf: partial)
                 let records = try JSONDecoder().decode([[String: String]].self, from: Data(contentsOf: table))
@@ -252,6 +256,14 @@ final class NativeApp: NSObject, NSApplicationDelegate {
                 await pause(240)
                 try snapshot("混合修复.png")
                 print("PASS advanced settings, rejected damaged data, PNG recovery and CSV conversion")
+                reveals.removeAll()
+                await model.runConversion { reveals.append($0) }
+                try assertStep(reveals.isEmpty, "重试全部失败时不应打开访达")
+                try original.dropLast(12).write(to: invalid)
+                await model.runConversion { reveals.append($0) }
+                guard let retried = model.items[0].output else { throw EngineError(detail: model.notice) }
+                try assertStep(reveals == [[retried]], "仅定位本轮重试结果")
+                print("PASS Finder requests: batch, partial failure, failed retry and successful retry")
             }
             NSApp.terminate(nil)
         } catch {

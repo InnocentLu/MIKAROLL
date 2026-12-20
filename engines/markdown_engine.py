@@ -238,7 +238,7 @@ def render_markdown_pdf(text, folder, html_path, output, *, add_contents, requir
 
 
 def render_document_pdf(html_path, output, page_numbers, stop_event, *, toc_id=None):
-    from engines.browser_engine import offline_page
+    from engines.browser_engine import document_print_options, offline_page
 
     with offline_page() as page:
         page.goto(html_path.as_uri(), wait_until="load", timeout=15000)
@@ -254,15 +254,7 @@ def render_document_pdf(html_path, output, page_numbers, stop_event, *, toc_id=N
         if missing_images:
             raise ValueError(f"无法加载文档图片：{', '.join(str(item)[:80] for item in missing_images[:3])}。"
                              "请检查相对路径，并将远程图片保存到本地。")
-        margin = {"top": "2cm", "bottom": "2.5cm", "left": "1.5cm", "right": "1.5cm"}
-        options = dict(format="A4", print_background=True, margin=margin)
-        if page_numbers:
-            options.update(
-                display_header_footer=True,
-                header_template="<span></span>",
-                footer_template='<div style="width:100%;text-align:center;font-size:11px">'
-                                '<span class="pageNumber"></span></div>',
-            )
+        options = document_print_options(page_numbers)
         if toc_id:
             from engines.markdown_pdf_contents import print_numbered_contents
 

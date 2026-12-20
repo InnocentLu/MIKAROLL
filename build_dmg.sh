@@ -27,12 +27,28 @@ fi
 
 
 
-echo "📦 正在将本地 Playwright 内核静态注入到 .app 内部..."
-cp -R ./ms-playwright "$APP_PATH/Contents/Frameworks/"
+echo "📦 正在将本地 Playwright 内核注入到 .app/Contents/Resources（_MEIPASS 路径）..."
+cp -R ./ms-playwright "$APP_PATH/Contents/Resources/"
 
-echo "🔐 正在清理不兼容签名的追踪缓存并执行深度自签名..."
-rm -rf "$APP_PATH/Contents/Frameworks/ms-playwright/.links"
-codesign --force --deep --sign - "$APP_PATH"
+echo "🔐 正在清理扩展属性并对所有 Mach-O 二进制进行签名..."
+rm -rf "$APP_PATH/Contents/Resources/ms-playwright/.links"
+# 移除 .dist-info / .data（包含损坏符号链接，不加 -type d）
+find "$APP_PATH" -name "*.dist-info" -exec rm -rf {} + 2>/dev/null || true
+find "$APP_PATH" -name "*.data" -exec rm -rf {} + 2>/dev/null || true
+# 移除所有损坏的符号链接
+find "$APP_PATH" -type l ! -e -delete 2>/dev/null || true
+# 移除 Vulkan ICD JSON 清单（无法被 codesign 签名，headless Chrome 在 macOS 上不需要它）
+find "$APP_PATH" -name "*icd*.json" -delete 2>/dev/null || true
+# 清除所有扩展属性
+xattr -cr "$APP_PATH" || true
+# 精确识别并签名所有 Mach-O 二进制文件
+find "$APP_PATH" -type f | while IFS= read -r f; do
+    if file "$f" 2>/dev/null | grep -q "Mach-O"; then
+        codesign --force --sign - "$f" 2>/dev/null || true
+    fi
+done
+# 签名主 bundle（--ignore-resources 跳过 JSON/Python 等资源文件的哈希验证）
+codesign --force --sign - --ignore-resources "$APP_PATH"
 
 # 清理旧 DMG
 rm -f "${DMG_DIR}/${DMG_NAME}"

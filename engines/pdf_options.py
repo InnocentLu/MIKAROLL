@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
-from engines.formats import MARKDOWN, target_formats
+from engines.formats import HTML, MARKDOWN, target_formats
 
 
 @dataclass(frozen=True)
@@ -34,5 +34,7 @@ def pdf_capabilities(source_type, target, structure=None, *, scan_error=""):
         return PdfCapabilities()
     if source_type == ".epub":
         return PdfCapabilities("EPUB 转换尚未接入可见目录")
+    if source_type in HTML:
+        return PdfCapabilities("HTML 转换尚未接入可见目录")
     reason = "当前 PDF 导出引擎尚未接入"
     return PdfCapabilities(reason, reason)

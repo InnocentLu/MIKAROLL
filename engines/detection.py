@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 from zipfile import BadZipFile, ZipFile
 
-from engines.formats import MARKDOWN, QMC_INPUTS, is_package, target_formats
+from engines.formats import HTML, MARKDOWN, QMC_INPUTS, is_package, target_formats
 
 
 @dataclass(frozen=True)
@@ -59,7 +59,7 @@ def _is_pdf(path, header, declared):
     if match is None:
         return False
     prefix = header[:match.start()].removeprefix(b"\xef\xbb\xbf")
-    if not prefix.strip(b"\0 \t\r\n\f") and declared not in MARKDOWN | {".csv", ".json"}:
+    if not prefix.strip(b"\0 \t\r\n\f") and declared not in MARKDOWN | HTML | {".csv", ".json"}:
         return True
     # A header mentioned in prose or shown as a code sample is ambiguous.
     # Check for the PDF cross-reference trailer, even if it is past the initial read.
@@ -129,6 +129,12 @@ def detect_format(path):
             return DetectedFormat(declared)
         label = declared[1:].upper() if declared else "无扩展名"
         return DetectedFormat(actual, f"文件名标记为 {label}，根据内容识别为 {actual[1:].upper()}。")
+    if declared in HTML:
+        from engines.html_engine import looks_like_html
+
+        if not looks_like_html(header):
+            return DetectedFormat("")
+        return DetectedFormat(declared, "离线打印本地样式和图片，TXT 仅提取静态正文。")
     if declared in MARKDOWN | {".csv", ".json"}:
         try:
             header.decode("utf-8-sig", errors="strict") if len(header) < 8192 else header.decode("utf-8-sig", errors="ignore")

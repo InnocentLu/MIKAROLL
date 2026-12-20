@@ -1,4 +1,5 @@
 import os
+import sys
 from pathlib import Path
 import tempfile
 from shutil import copyfile
@@ -90,6 +91,17 @@ def convert_audio_video(input_path, output_path, stop_event=None, *, source_type
                 input_path.write_bytes(data)
 
             ffmpeg = find_tool("ffmpeg")
+            if ffmpeg is None and sys.platform == "darwin" and source == ".wav" and target == ".flac":
+                # Core Audio is available on a clean Mac without a separate FFmpeg binary.
+                codec = f"flac@{settings.sample_rate}" if settings.sample_rate else "flac"
+                channels = ["-c", str(settings.channels)] if settings.channels else []
+                result = run_command(["/usr/bin/afconvert", "-f", "flac", "-d", codec, *channels,
+                                      str(input_path), str(output_path)], stop_event, cwd=temp)
+                require_command_success(result, "Core Audio")
+                with output_path.open("rb") as stream:
+                    if stream.read(4) != b"fLaC":
+                        raise ValueError("未生成有效的 FLAC 文件。")
+                return True, None
             if ffmpeg is None:
                 raise RuntimeError("找不到 FFmpeg。请安装 FFmpeg，或将可执行文件放入程序的 bin 目录。")
             seek = ["-ss", str(settings.gif_start)] if target == ".gif" and settings.gif_start is not None else []

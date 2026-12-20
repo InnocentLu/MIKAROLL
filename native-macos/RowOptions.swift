@@ -6,8 +6,10 @@ import SwiftUI
 final class RowOptionsVisibility: ObservableObject {
     enum Region { case button, panel }
 
+    @Published var showingPDF = false
     @Published var presented = false {
         didSet {
+            if !presented { showingPDF = false }
             pendingClose?.cancel()
             if !presented && hovered == .panel { hovered = nil }
         }
@@ -46,10 +48,11 @@ struct RowOptionsButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("文件选项")
+        .accessibilityLabel("更多")
+        .help("更多")
         .onHover { visibility.hover(.button, inside: $0) }
         .popover(isPresented: $visibility.presented) {
-            RowOptionsPanel(model: model, id: id) { visibility.presented = false }
+            RowOptionsPanel(model: model, id: id, showingPDF: $visibility.showingPDF) { visibility.presented = false }
                 .onHover { visibility.hover(.panel, inside: $0) }
                 .onExitCommand { visibility.presented = false }
         }
@@ -61,13 +64,44 @@ struct RowOptionsButton: View {
 struct RowOptionsPanel: View {
     @ObservedObject var model: WorkbenchModel
     let id: String
+    @Binding var showingPDF: Bool
     let close: () -> Void
     @Environment(\.colorScheme) private var scheme
     private var item: QueueItem? { model.items.first { $0.id == id } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let item {
+            if let item, item.source.source == ".pdf", showingPDF {
+                Button { showingPDF = false } label: {
+                    Label("PDF 工具", systemImage: "chevron.left").fontWeight(.semibold)
+                        .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
+                }
+                Divider()
+                ForEach(PDFTool.allCases) { tool in
+                    Button {
+                        close()
+                        model.pdfAction = PDFAction(tool: tool, item: item, model: model)
+                    } label: {
+                        Text(tool.title).frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                }
+            } else if let item {
+                if item.source.source == ".pdf" {
+                    Button { showingPDF = true } label: {
+                        HStack {
+                            Label("PDF 工具", systemImage: "doc.on.doc")
+                            Spacer()
+                            Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                        }.frame(minHeight: 26).contentShape(Rectangle())
+                    }
+                    Divider()
+                }
+                if PhotoAction.supports(item.source.source) {
+                    photoButton(.text, "text.viewfinder", item)
+                    photoButton(.crop, "crop", item)
+                    Divider()
+                }
                 if !item.controls.isEmpty {
                     HStack {
                         Text("转换设置").fontWeight(.semibold)
@@ -142,6 +176,17 @@ struct RowOptionsPanel: View {
         .frame(width: item?.controls.isEmpty == false ? 244 : 184)
         .padding(12)
         .contentShape(Rectangle())
+    }
+
+    private func photoButton(_ kind: PhotoAction.Kind, _ icon: String, _ item: QueueItem) -> some View {
+        Button {
+            close()
+            model.photoAction = PhotoAction(kind, item: item, output: model.outputFolder)
+        } label: {
+            Label(kind.rawValue, systemImage: icon)
+                .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
+                .contentShape(Rectangle())
+        }
     }
 
     private func selection(_ control: ConversionControl, target: String) -> Binding<Int> {

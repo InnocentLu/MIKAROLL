@@ -14,6 +14,7 @@ struct QueueItem: Identifiable {
     var detail: String?
     var repairing: Bool { target == "repair" }
     var output: URL?
+    var results: [OutputFile] = []
     var error: String?
     var id: String { source.id }
 
@@ -37,6 +38,11 @@ enum DragPreviewMode: String, CaseIterable {
 final class WorkbenchModel: ObservableObject {
     @Published var items: [QueueItem] = []
     @Published var outputFolder: URL?
+    @Published var expandedResults = Set<String>()
+    @Published var renameAction: RenameAction?
+    @Published var exportDraft: ConversionDraft?
+    @Published var pdfAction: PDFAction?
+    @Published var photoAction: PhotoAction?
     @Published var scanning = false
     @Published var running = false
     @Published var stopping = false
@@ -85,6 +91,7 @@ final class WorkbenchModel: ObservableObject {
 
     func remove(_ id: String) {
         guard !busy else { return }
+        expandedResults.remove(id)
         items.removeAll { $0.id == id }
         notice = ""
         if items.isEmpty {
@@ -177,9 +184,81 @@ final class WorkbenchModel: ObservableObject {
         }
     }
 
+    private var batchIndices: [Int] {
+        let pending = items.indices.filter { items[$0].output == nil }
+        return pending.isEmpty ? Array(items.indices) : pending
+    }
+
+    private func convert(_ item: QueueItem, into folder: URL) async throws -> BridgeReply {
+        try await engine.execute(.init(operation: "convert", path: item.source.path,
+            folder: folder.path, target: item.target,
+            contents: item.target == ".pdf" && item.contents,
+            pageNumbers: item.target == ".pdf" && item.pageNumbers,
+            source: item.source.source, advanced: item.advanced))
+    }
+
     func start() {
-        guard !busy else { return }
-        Task { await runConversion() }
+        guard !busy, exportDraft == nil else { return }
+        Task { await prepareExports() }
+    }
+
+    // For variable-length exports ask the actual engine once, keeping its output
+    // private until confirmation. Fixed-format tasks wait for user confirmation.
+    func prepareExports() async {
+        guard !busy, exportDraft == nil, !items.isEmpty else { return }
+        let draft = ConversionDraft()
+        var names = ExportNames()
+        let batch = batchIndices
+        running = true
+        stopping = false
+        clearDragHover()
+        reception = nil
+        total = batch.count
+        progress = 0
+        defer {
+            running = false
+            stopping = false
+            finishQuit()
+        }
+        for index in batch {
+            let item = items[index]
+            let source = URL(fileURLWithPath: item.source.path)
+            let folder = outputFolder ?? source.deletingLastPathComponent()
+            do {
+                let multiple = ([".png", ".jpg"].contains(item.target) &&
+                    [".pdf", ".ppt", ".pptx", ".key"].contains(item.source.source)) ||
+                    (item.target == ".csv" && item.source.source != ".json") || item.target == ".md"
+                var plan: ExportPlan
+                var prepared: (ExportStage, BridgeReply)?
+                if multiple {
+                    notice = "正在准备输出清单 · " + item.source.name
+                    let stage = try ExportStage(for: folder)
+                    let reply = try await convert(item, into: stage.directory)
+                    guard let result = reply.output else { throw EngineError(detail: "未生成可保存的文件。") }
+                    plan = try stage.plan(for: URL(fileURLWithPath: result), folder: folder)
+                    prepared = (stage, reply)
+                } else {
+                    let suffix = item.repairing ? "_修复" + item.source.source :
+                        (item.target == ".long.png" ? "_长图.png" : item.target)
+                    plan = ExportPlan(folder: folder, file: source.deletingPathExtension().lastPathComponent + suffix)
+                }
+                try plan.suggest(using: &names)
+                draft.exports.append(.init(id: item.id, input: item.source.name, plan: plan, prepared: prepared))
+            } catch is CancellationError {
+                stopping = true
+            } catch {
+                items[index].error = error.localizedDescription
+                draft.failures[item.id] = error.localizedDescription
+            }
+            if stopping { notice = "已停止，未保存文件"; return }
+        }
+        if draft.exports.isEmpty {
+            done = false
+            notice = "没有可保存的文件，请检查文件行中的提示。"
+        } else {
+            notice = "请确认文件名"
+            exportDraft = draft
+        }
     }
 
     func stop() {
@@ -188,10 +267,11 @@ final class WorkbenchModel: ObservableObject {
         engine.cancel()
     }
 
-    func runConversion(reveal: ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) }) async {
+    func runConversion(draft: ConversionDraft? = nil, reveal: ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) }) async {
         guard !busy, !items.isEmpty else { return }
-        let pending = items.indices.filter { items[$0].output == nil }
-        let batch = pending.isEmpty ? Array(items.indices) : pending
+        let batch = batchIndices
+        defer { draft?.discardPrepared() }
+        let plans = Dictionary(uniqueKeysWithValues: (draft?.exports ?? []).map { ($0.id, $0) })
         running = true
         stopping = false
         clearDragHover()
@@ -210,14 +290,29 @@ final class WorkbenchModel: ObservableObject {
             items[index].error = nil
             items[index].detail = nil
             do {
-                let reply = try await engine.execute(.init(operation: "convert", path: item.source.path,
-                    folder: folder.path, target: item.target,
-                    contents: item.target == ".pdf" && item.contents,
-                    pageNumbers: item.target == ".pdf" && item.pageNumbers,
-                    source: item.source.source, advanced: item.advanced))
-                guard let output = reply.output else { throw EngineError(detail: "缺少输出文件位置。") }
-                let result = URL(fileURLWithPath: output)
+                let reply: BridgeReply
+                let result: URL
+                if let draft {
+                    guard let choice = plans[item.id] else {
+                        throw EngineError(detail: draft.failures[item.id] ?? "文件清单已变化，请重新确认。")
+                    }
+                    let stage: ExportStage
+                    if let prepared = choice.prepared {
+                        (stage, reply) = prepared
+                    } else {
+                        stage = try ExportStage(for: choice.plan.folder)
+                        reply = try await convert(item, into: stage.directory)
+                    }
+                    guard !stopping else { throw CancellationError() }
+                    guard let output = reply.output else { throw EngineError(detail: "缺少输出文件位置。") }
+                    result = try stage.publish(URL(fileURLWithPath: output), as: choice.plan)
+                } else {
+                    reply = try await convert(item, into: folder)
+                    guard let output = reply.output else { throw EngineError(detail: "缺少输出文件位置。") }
+                    result = URL(fileURLWithPath: output)
+                }
                 items[index].output = result
+                record(result, owner: item.id)
                 items[index].detail = reply.detail
                 outputs.append(result)
             } catch is CancellationError {

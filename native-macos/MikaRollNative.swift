@@ -4,12 +4,13 @@ import SwiftUI
 
 @MainActor
 final class NativeApp: NSObject, NSApplicationDelegate {
+    private static let testModes = ["--benchmark", "--verify", "--verify-gif"]
     let model: WorkbenchModel
     let art: MikaArt
     let dragFeedback = WindowDragFeedback()
     var window: NSWindow!
     init(root: URL) throws {
-        let isTesting = CommandLine.arguments.dropFirst().contains { $0 == "--verify" || $0 == "--benchmark" }
+        let isTesting = CommandLine.arguments.dropFirst().contains { Self.testModes.contains($0) }
         let preferences = isTesting ? nil : UserDefaults(suiteName: "com.innocentlu.mikaroll.native.trial")
         model = WorkbenchModel(root: root, preferences: preferences)
         art = try MikaArt(root: root)
@@ -36,7 +37,7 @@ final class NativeApp: NSObject, NSApplicationDelegate {
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         let args = Array(CommandLine.arguments.dropFirst())
-        if args.count == 3 && (args[0] == "--benchmark" || args[0] == "--verify") {
+        if args.count == 3 && Self.testModes.contains(args[0]) {
             Task { await exercise(mode: args[0], input: URL(fileURLWithPath: args[1]),
                                   output: URL(fileURLWithPath: args[2], isDirectory: true)) }
         }
@@ -45,6 +46,7 @@ final class NativeApp: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        model.exportDraft?.discardPrepared()
         guard model.busy else { return .terminateNow }
         model.quitPending = true
         model.stop()
@@ -78,7 +80,9 @@ final class NativeApp: NSObject, NSApplicationDelegate {
         }
 
         do {
-            if mode == "--benchmark" {
+            if mode == "--verify-gif" {
+                try await verifyPlayback(input: input, output: output)
+            } else if mode == "--benchmark" {
                 await pause(1300)
                 try mark("idle")
                 await pause(2200)
@@ -277,13 +281,18 @@ final class NativeApp: NSObject, NSApplicationDelegate {
 enum MikaRollNative {
     @MainActor
     static func main() {
+        #if MIKAROLL_BUNDLE
+        guard let rootURL = Bundle.main.resourceURL else { exit(2) }
+        #else
         guard let root = ProcessInfo.processInfo.environment["MIKAROLL_ROOT"] else {
             FileHandle.standardError.write(Data("请运行「启动 MikaRoll 原生试用.command」。\n".utf8))
             exit(2)
         }
+        let rootURL = URL(fileURLWithPath: root)
+        #endif
         do {
             let app = NSApplication.shared
-            let delegate = try NativeApp(root: URL(fileURLWithPath: root))
+            let delegate = try NativeApp(root: rootURL)
             app.setActivationPolicy(.regular)
             let menu = NSMenu()
             let main = NSMenuItem()

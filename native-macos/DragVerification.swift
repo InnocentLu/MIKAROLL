@@ -67,6 +67,8 @@ extension NativeApp {
                                                              y: target.bounds.height * y), to: nil)
         }
         func release(_ sender: TestFileDrag, notice: String) async throws {
+            // Consecutive drops may have identical counts. Wait for this scan's result.
+            model.notice = ""
             try check(target.prepareForDragOperation(sender) && !sender.animatesToDestination, "松手准备")
             try check(target.performDragOperation(sender) && badge.isHidden && model.hoverCount == 0, "松手即清理")
             for _ in 0..<300 {
@@ -124,6 +126,90 @@ extension NativeApp {
         try check(target.draggingEntered(second) == .copy, "重复文件仍按拖入件数显示")
         try await release(second, notice: "拖入 3 件 · 新增 0 项")
         try check(model.reception == nil && model.items.count == 3, "全部重复无烟雾")
+
+        let previousItems = model.items
+        let previousOutput = model.outputFolder
+        let fragment = scratch.appendingPathComponent("网页片段.HTM")
+        let page = scratch.appendingPathComponent("本地网页.html")
+        let badHTML = scratch.appendingPathComponent("无效网页.html")
+        let resources = scratch.appendingPathComponent("网页资源", isDirectory: true)
+        try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+        let css = """
+            * { box-sizing: border-box }
+            body { margin:0; font:22px sans-serif; color:#263550 }
+            .top { display:flex; align-items:center; gap:22px; background:#1769ca; color:white;
+                   height:112px; padding:0 36px; font-size:32px; font-weight:bold }
+            .top img { width:44px; height:44px; border-radius:10px }
+            .steps { display:flex; justify-content:space-between; margin:70px 12%; position:relative }
+            .steps::before { content:""; position:absolute; top:13px; left:0; right:0;
+                             height:8px; background:#24b899 }
+            .steps b { position:relative; padding:0 14px; background:white; color:#16735d }
+            .info { display:grid; grid-template-columns:repeat(3,1fr); text-align:center;
+                    background:#f2f6fc; margin:0 32px; padding:36px 0; border-radius:14px }
+            button { margin:36px 32px; padding:12px 32px; font:inherit; color:white;
+                     background:#7052ba; border:0; border-radius:22px }
+            @media print { .top { display:none } }
+            """
+        let imageData = try Data(contentsOf: photo)
+        try imageData.write(to: resources.appendingPathComponent("标记.png"))
+        try Data(css.utf8).write(to: resources.appendingPathComponent("样式.css"))
+        func example(_ embedded: Bool) -> Data {
+            let style = embedded ? "<style>\(css)</style>" : "<link rel='stylesheet' href='网页资源/样式.css'>"
+            let logo = embedded ? "data:image/png;base64,\(imageData.base64EncodedString())" : "网页资源/标记.png"
+            return Data("""
+                \u{FEFF}<!doctype html><html><head>\(style)</head><body>
+                <header class="top"><img src="\(logo)">示例工作台</header>
+                <div class="steps"><b>录入</b><b>校验</b><b>完成</b></div>
+                <form class="info"><label>甲列</label><label>乙列</label><label>丙列</label></form>
+                <button type="button" onclick="alert(0)">查看详情</button>
+                <p hidden>隐藏信息</p><script>document.body.innerText='脚本改写'</script>
+                </body></html>
+                """.utf8)
+        }
+        let fragmentData = example(true)
+        let pageData = example(false)
+        try fragmentData.write(to: fragment)
+        try pageData.write(to: page)
+        try Data([0, 255, 0]).write(to: badHTML)
+        first.write([fragment, badHTML])
+        locate(first, x: 0.99, y: 0.52)
+        try check(target.draggingEntered(first) == .copy && model.hoverCount == 2, "HTM 与坏输入从右侧进入")
+        try await release(first, notice: "拖入 2 件 · 新增 1 项")
+        try check(model.notice.contains("不支持"), "拒绝无效 HTML")
+        first.write([page, fragment])
+        locate(first, x: 0.01, y: 0.48)
+        try check(target.draggingEntered(first) == .copy && model.hoverCount == 2, "HTML 从左侧进入")
+        try await release(first, notice: "拖入 2 件 · 新增 1 项")
+        try check(model.notice.contains("重复") && !model.running, "识别重复 HTM，保持待转换")
+        let dropped = Array(model.items.dropFirst(previousItems.count))
+        try check(dropped.map { $0.source.source } == [".htm", ".html"] && dropped.allSatisfy {
+            $0.target == ".pdf" && $0.source.formats.map(\.id) == [".pdf", ".txt"] &&
+            !$0.source.contentsReason.isEmpty && $0.source.pageNumbersReason.isEmpty && $0.output == nil
+        }, "HTML 目标与 PDF 能力")
+        // Exercise the same load(urls) callback used after NSOpenPanel returns.
+        let duplicates = await model.load([fragment, page])
+        try check(duplicates == 0 && model.notice.contains("重复"), "两种入口共享去重")
+        model.items.removeAll()
+        let imported = await model.load([fragment, page])
+        try check(imported == 2 && model.items.map(\.id) == dropped.map(\.id) && model.reception == nil,
+                  "手选文件与拖放识别一致")
+        model.outputFolder = scratch
+        model.edit(dropped[0].id, pages: true)
+        await model.runConversion { _ in }
+        try check(model.items.allSatisfy { $0.output?.pathExtension == "pdf" }, model.notice)
+        try await Task.sleep(for: .milliseconds(120))
+        try snapshot("HTML-原生转换.png")
+        for item in dropped { model.edit(item.id, target: ".txt") }
+        await model.runConversion { _ in }
+        let texts = try model.items.compactMap(\.output).map { try String(contentsOf: $0, encoding: .utf8) }
+        try check(texts == Array(repeating: "示例工作台\n\n录入校验完成\n", count: 2), "HTML 纯文本正文")
+        let unchanged = try Data(contentsOf: fragment) == fragmentData && Data(contentsOf: page) == pageData
+        let resourcesUnchanged = try Data(contentsOf: resources.appendingPathComponent("标记.png")) == imageData &&
+            Data(contentsOf: resources.appendingPathComponent("样式.css")) == Data(css.utf8)
+        try check(unchanged && resourcesUnchanged, "HTML 原文件与配套 CSS 和图片")
+        model.outputFolder = previousOutput
+        model.items = previousItems
+        print("PASS synthetic HTML: right .HTM, left .html, invalid, duplicate, picker load callback, PDF + TXT, originals")
 
         let folder = scratch.appendingPathComponent("拖放目录/子目录", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

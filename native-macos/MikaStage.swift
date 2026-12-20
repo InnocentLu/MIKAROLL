@@ -8,8 +8,7 @@ final class MikaArt {
     let stars: NSImage
     let words: NSImage
     let roll: NSImage
-    let completed: NSImage
-    let gif: URL
+    fileprivate let gif: GIFFrames?
 
     init(root: URL) throws {
         func read(_ resource: String) throws -> NSImage {
@@ -29,8 +28,7 @@ final class MikaArt {
         }
         words = NSImage(cgImage: cropped, size: NSSize(width: 281, height: 479))
         roll = try read("native-macos/assets/roll.png")
-        completed = try read("image/down.jpg")
-        gif = root.appendingPathComponent("image/doing.gif")
+        gif = GIFFrames(url: root.appendingPathComponent("image/doing.gif"))
     }
 }
 
@@ -43,9 +41,11 @@ struct MikaStage: View {
             let size = min(area.size.width, area.size.height, 374)
             Group {
                 if model.running {
-                    GIFView(url: art.gif, reduced: model.reduced)
-                } else if model.done {
-                    Image(nsImage: art.completed).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 20))
+                    if let gif = art.gif {
+                        GIFView(frames: gif, reduced: model.reduced)
+                    } else {
+                        Image(nsImage: art.character).resizable().scaledToFit()
+                    }
                 } else {
                     TimelineView(.animation(minimumInterval: 1 / 30, paused: model.reduced)) { tick in
                         idle(size: size, date: tick.date)
@@ -88,35 +88,64 @@ struct MikaStage: View {
     }
 }
 
+// One ImageIO source per window. Keep the first frame ready for even a short job
+// and decode subsequent frames off the main actor, one frame ahead.
+private actor GIFFrames {
+    let first: CGImage
+    let count: Int
+    private let source: CGImageSource
+
+    init?(url: URL) {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              CGImageSourceGetCount(source) > 0,
+              let first = CGImageSourceCreateImageAtIndex(source, 0,
+                  [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else { return nil }
+        self.source = source
+        self.first = first
+        count = CGImageSourceGetCount(source)
+    }
+
+    func next(after index: Int) -> (image: CGImage, delay: Duration) {
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
+        let gif = properties?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+        let seconds = gif?[kCGImagePropertyGIFUnclampedDelayTime] as? Double
+            ?? gif?[kCGImagePropertyGIFDelayTime] as? Double ?? 0.06
+        let nextIndex = (index + 1) % count
+        let next = nextIndex == 0 ? first : CGImageSourceCreateImageAtIndex(source, nextIndex,
+            [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+        return (next ?? first, .seconds(max(0.02, seconds)))
+    }
+}
+
 private final class GIFFrame: ObservableObject {
     @Published var image: CGImage?
 }
 
 private struct GIFView: View {
-    let url: URL
+    let frames: GIFFrames
     let reduced: Bool
     @StateObject private var frame = GIFFrame()
 
     var body: some View {
-        Group {
-            if let image = frame.image {
-                Image(decorative: image, scale: 1).resizable().scaledToFit()
+        // A conditional Group with no initial image has no view to host .task.
+        Image(decorative: reduced ? frames.first : (frame.image ?? frames.first), scale: 1)
+            .resizable()
+            .scaledToFit()
+            .task(id: reduced) {
+                frame.image = nil
+                guard !reduced, frames.count > 1 else { return }
+                var index = 0
+                let clock = ContinuousClock()
+                while !Task.isCancelled {
+                    let start = clock.now
+                    let next = await frames.next(after: index)
+                    do {
+                        try await clock.sleep(until: start + next.delay)
+                    } catch { return }
+                    guard !Task.isCancelled else { return }
+                    frame.image = next.image
+                    index = (index + 1) % frames.count
+                }
             }
-        }
-        .task(id: reduced) {
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return }
-            let count = CGImageSourceGetCount(source)
-            guard count > 0 else { return }
-            var index = 0
-            while !Task.isCancelled {
-                frame.image = CGImageSourceCreateImageAtIndex(source, index, [kCGImageSourceShouldCache: false] as CFDictionary)
-                if reduced { return }
-                let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
-                let gif = properties?[kCGImagePropertyGIFDictionary] as? [CFString: Double]
-                let delay = gif?[kCGImagePropertyGIFUnclampedDelayTime] ?? gif?[kCGImagePropertyGIFDelayTime] ?? 0.06
-                try? await Task.sleep(for: .seconds(max(0.02, delay)))
-                index = (index + 1) % count
-            }
-        }
     }
 }

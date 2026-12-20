@@ -49,6 +49,14 @@ struct BridgeRequest: Encodable {
     var pageNumbers: Bool? = nil
     var source: String? = nil
     var advanced: [String: Int]? = nil
+    var pdfTool: String? = nil
+    var selection: String? = nil
+    var plan: Bool? = nil
+    var acceptSignatureLoss: Bool? = nil
+    var every: Int? = nil
+    var allPages: Bool? = nil
+    var angle: Int? = nil
+    var smaller: Bool? = nil
 }
 
 struct BridgeReply: Decodable {
@@ -58,6 +66,12 @@ struct BridgeReply: Decodable {
     var detail: String?
     var error: String?
     var cancelled: Bool?
+    var pageCount: Int?
+    var beforeBytes: Int64?
+    var afterBytes: Int64?
+    var signed: Bool?
+    var problem: String?
+    var partNames: [String]?
 }
 
 struct EngineError: LocalizedError {
@@ -106,9 +120,20 @@ final class EngineBridge: @unchecked Sendable {
         defer { try? reader.close(); try? writer.close() }
 
         let process = Process()
+        #if MIKAROLL_BUNDLE
+        process.executableURL = root.appendingPathComponent("worker/MikaRollWorker")
+        process.currentDirectoryURL = work
+        process.environment = [
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
+            "TMPDIR": FileManager.default.temporaryDirectory.path,
+            "LANG": "en_US.UTF-8"
+        ]
+        #else
         process.executableURL = root.appendingPathComponent(".conda/bin/python")
         process.currentDirectoryURL = root
         process.arguments = [root.appendingPathComponent("native-macos/engine_worker.py").path]
+        #endif
         process.standardInput = reader
         process.standardOutput = writer
         process.standardError = FileHandle.nullDevice
@@ -123,7 +148,7 @@ final class EngineBridge: @unchecked Sendable {
         let data = try Data(contentsOf: output)
         guard process.terminationStatus == 0, let reply = try? JSONDecoder().decode(BridgeReply.self, from: data) else {
             if wasCancelled { throw CancellationError() }
-            throw EngineError(detail: "转换进程未返回有效结果。请通过源码启动入口检查本地依赖。")
+            throw EngineError(detail: "转换进程未返回有效结果。请检查应用文件及转换依赖是否完整。")
         }
         // Preserve a result atomically published just before a stop request.
         if reply.cancelled == true || (wasCancelled && reply.output == nil) { throw CancellationError() }

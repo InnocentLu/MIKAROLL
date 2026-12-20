@@ -6,6 +6,7 @@ PRESENTATIONS = {".ppt", ".pptx", ".key"}
 WORD_DOCUMENTS = {".doc", ".docx", ".pages"}
 SPREADSHEETS = {".xls", ".xlsx", ".numbers"}
 MARKDOWN = {".md", ".markdown"}
+HTML = frozenset({".html", ".htm"})
 PAGE_IMAGES = (".png", ".jpg", ".long.png")
 
 IMAGE_INPUTS = {
@@ -48,6 +49,8 @@ def target_formats(source, platform=None):
         return (".docx", *PAGE_IMAGES, ".txt")
     if source in MARKDOWN:
         return (".pdf", ".docx", ".html", ".pptx", ".txt")
+    if source in HTML:
+        return (".pdf", ".txt")
     if source == ".epub":
         return (".pdf", ".txt")
     if source == ".csv":

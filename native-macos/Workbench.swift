@@ -62,6 +62,26 @@ struct Workbench: View {
                 .overlay(accent.opacity(scheme == .dark ? 0.035 : 0.019))
         }
         .tint(accent)
+        .sheet(item: $model.exportDraft) { draft in
+            ConversionNamesSheet(draft: draft, model: model).tint(accent)
+        }
+        .sheet(item: $model.renameAction) { action in
+            RenameSheet(action: action, model: model).tint(accent)
+        }
+        .sheet(item: $model.pdfAction) { action in
+            PDFToolSheet(action: action, root: model.root) { output in
+                model.notice = "已保存 " + output.lastPathComponent
+                model.record(output, owner: action.owner)
+                NSWorkspace.shared.activateFileViewerSelecting([output])
+            }.tint(accent)
+        }
+        .sheet(item: $model.photoAction) { action in
+            PhotoActionSheet(action: action) { output in
+                model.notice = "已生成 " + output.lastPathComponent
+                model.record(output, owner: action.owner)
+                NSWorkspace.shared.activateFileViewerSelecting([output])
+            }.tint(accent)
+        }
         .onChange(of: model.busy) { invalidateDrag() }
         .onChange(of: model.reduced) { invalidateDrag() }
         .onChange(of: model.dragPreviewMode) { invalidateDrag() }
@@ -70,7 +90,11 @@ struct Workbench: View {
     private var workspace: some View {
         GeometryReader { bounds in
             let height = bounds.size.height
-            let reserved = CGFloat(model.items.count) * 62 + 16
+            let reserved = model.items.reduce(CGFloat(16)) { height, item in
+                let n = item.results.count
+                let rows = n > 1 ? 1 + (model.expandedResults.contains(item.id) ? n : 0) : n
+                return height + 62 + CGFloat(rows) * 32
+            }
             let importHeight = model.items.isEmpty ? height : max(84, height - reserved)
             VStack(spacing: 12) {
                 ImportArea(model: model, art: art)
@@ -80,6 +104,7 @@ struct Workbench: View {
                         LazyVStack(spacing: 0) {
                             ForEach(model.items) { item in
                                 fileRow(item)
+                                ResultRows(model: model, item: item).disabled(model.busy)
                                 if item.id != model.items.last?.id { Divider().opacity(0.6) }
                             }
                         }
@@ -94,7 +119,7 @@ struct Workbench: View {
         VStack(spacing: 12) {
             MikaStage(model: model, art: art)
                 .background {
-                    if !model.running && !model.done {
+                    if !model.running {
                         GeometryReader { area in
                             let radius = min(area.size.width, area.size.height) / 2
                             RadialGradient(colors: [Color.pink.opacity(scheme == .dark ? 0.095 : 0.07), .clear],

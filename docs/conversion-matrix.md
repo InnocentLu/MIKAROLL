@@ -39,6 +39,7 @@ Windows 表中空白的 Apple 专属目标属于平台差异。需要 FFmpeg、P
 |---|---|---|---|---|
 | DOC | PDF、PAGES、MD、TXT | 旧 MD 实际是纯文本。Pages 依赖原生应用 | PDF、PAGES、DOCX、MD、TXT | Word 或 iWork 及自动化权限。结构化 MD 用 Pandoc |
 | DOCX | PDF、PAGES、MD、TXT | 旧 MD 实际是纯文本。Pages 依赖原生应用 | PDF、PAGES、MD、TXT | Word 或 iWork 及自动化权限。结构化 MD 用 Pandoc |
+| HTML、HTM | — | 此前未识别为输入 | PDF、TXT | html5lib 解析 UTF-8 网页。PDF 用 tinycss2 和离线 Chromium 保留屏幕样式、背景、分栏和允许的本地位图，可加页码。TXT 只提取正文 |
 | KEY | PDF、PPTX、PNG 分页、JPG 分页 | 旧界面曾展示，未进入文档分发 | PDF、PPTX、PNG 分页、JPG 分页、PNG 长图 | Word 或 iWork 及自动化权限。结构化 MD 用 Pandoc |
 | MARKDOWN | PDF、DOCX、HTML、TXT | 有执行分支。旧 PDF 依赖浏览器，公式引用 CDN | PDF、DOCX、HTML、PPTX、TXT | PDF 用 Chromium。DOCX/PPTX 用 Pandoc |
 | MD | PDF、DOCX、HTML、TXT | 有执行分支。旧 PDF 依赖浏览器，公式引用 CDN | PDF、DOCX、HTML、PPTX、TXT | PDF 用 Chromium。DOCX/PPTX 用 Pandoc |

@@ -7,7 +7,7 @@ import tempfile
 from urllib.parse import urlsplit
 
 from engines.formats import (
-    MARKDOWN, PAGE_IMAGES, PRESENTATIONS, SPREADSHEETS, WORD_DOCUMENTS, target_formats,
+    HTML, MARKDOWN, PAGE_IMAGES, PRESENTATIONS, SPREADSHEETS, WORD_DOCUMENTS, target_formats,
 )
 from utils.helpers import check_cancelled, find_tool, require_command_success, run_command
 
@@ -370,6 +370,7 @@ def convert_document(
 
         with tempfile.TemporaryDirectory(prefix=".mikaroll-doc-", dir=output.parent) as directory:
             temp = Path(directory)
+            detail = None
             if source_ext in PRESENTATIONS:
                 if target in {*PAGE_IMAGES, ".docx"}:
                     intermediate = temp / "slides.pdf"
@@ -399,6 +400,10 @@ def convert_document(
                 from engines.ebook_engine import convert_epub
 
                 convert_epub(source, output, target, temp, stop_event, page_numbers=page_numbers)
+            elif source_ext in HTML:
+                from engines.html_engine import convert_html
+
+                detail = convert_html(source, output, target, page_numbers=page_numbers, stop_event=stop_event)
             elif source_ext in MARKDOWN:
                 if target in {".docx", ".pptx"}:
                     _pandoc_convert(source, output, target, temp, stop_event)
@@ -427,6 +432,6 @@ def convert_document(
             with pymupdf.open(output) as pdf:
                 if not pdf.is_pdf or not pdf.page_count:
                     raise RuntimeError("转换引擎没有生成有效的 PDF。")
-        return True, None
+        return True, detail
     except Exception as error:
         return False, str(error)

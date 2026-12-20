@@ -4,6 +4,19 @@ from pathlib import Path
 import sys
 
 
+def document_print_options(page_numbers):
+    margin = {"top": "2cm", "bottom": "2.5cm", "left": "1.5cm", "right": "1.5cm"}
+    options = dict(format="A4", print_background=True, margin=margin)
+    if page_numbers:
+        options.update(
+            display_header_footer=True,
+            header_template="<span></span>",
+            footer_template='<div style="width:100%;text-align:center;font-size:11px">'
+                            '<span class="pageNumber"></span></div>',
+        )
+    return options
+
+
 def _bundled_shell(playwright_package):
     if not getattr(sys, "frozen", False):
         return None

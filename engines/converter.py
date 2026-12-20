@@ -1,14 +1,12 @@
 from pathlib import Path
 import os
 import tempfile
-import shutil
+from types import MappingProxyType
 
 from engines.detection import detect_format
-from engines.formats import (
-    AUDIO_INPUTS, IMAGE_INPUTS, MARKDOWN, PAGE_IMAGES, PRESENTATIONS, QMC_INPUTS,
-    SPREADSHEETS, VIDEO_INPUTS, VIDEO_TARGETS, WORD_DOCUMENTS, is_package, target_formats,
-)
+from engines.formats import MARKDOWN, PAGE_IMAGES, PRESENTATIONS, is_package, target_formats
 from engines.pdf_options import pdf_capabilities
+from engines.strategies import ConversionContext, ConversionStrategy, DEFAULT_STRATEGIES
 from utils.helpers import check_cancelled
 
 
@@ -57,8 +55,9 @@ def _publish_output(staged, destination):
 def convert_file(
     source, target, output_dir, *, custom_name="", format_enhance=False, stop_event=None,
     add_toc=None, page_numbers=None, image_settings=None, video_settings=None, pdf_options=None,
-    advanced=None, expected_source=None,
+    advanced=None, expected_source=None, _strategies: tuple[ConversionStrategy, ...] = (), on_notice=None,
 ):
+    """Validate a request, run the first matching strategy and publish its result."""
     source = Path(source).absolute()
     if not (source.is_file() or is_package(source)):
         raise ValueError("源文件不存在或无法读取。")
@@ -99,44 +98,29 @@ def convert_file(
         raise ValueError("自定义文件名包含不允许的字符。")
     check_cancelled(stop_event)
 
+    strategy = next(
+        (candidate for candidate in (*_strategies, *DEFAULT_STRATEGIES) if candidate.supports(source_ext, target)),
+        None,
+    )
+    if strategy is None:
+        raise RuntimeError(f"缺少 {source_ext} → {target} 的转换策略。")
+
     output_dir = Path(output_dir).absolute()
     with tempfile.TemporaryDirectory(prefix=".mikaroll-", dir=output_dir) as directory:
         staged = Path(directory) / (stem + target)
-        if source_ext in IMAGE_INPUTS and target not in VIDEO_TARGETS:
-            from engines.image_engine import convert_image
-
-            success, error = convert_image(source, staged, stop_event, source_type=source_ext, settings=image_settings)
-        elif source_ext in AUDIO_INPUTS | VIDEO_INPUTS | QMC_INPUTS or target in VIDEO_TARGETS:
-            from engines.audio_engine import convert_audio_video
-
-            success, error = convert_audio_video(source, staged, stop_event, source_type=source_ext, settings=video_settings)
-        elif source_ext in {".csv", ".json"}:
-            from engines.table_engine import convert_table
-
-            success, error = convert_table(source, staged, stop_event, **extra)
-        else:
-            from engines.doc_engine import convert_document
-
-            input_file = source
-            if source_ext in (WORD_DOCUMENTS | PRESENTATIONS | SPREADSHEETS) and source_ext != source.suffix.lower():
-                input_directory = Path(directory) / "input"
-                input_directory.mkdir()
-                input_file = input_directory / (source.stem + source_ext)
-                shutil.copyfile(source, input_file)
-            pdf_arguments = {}
-            if target == ".pdf":
-                if source_ext in MARKDOWN:
-                    pdf_arguments.update(add_toc=add_toc, page_numbers=page_numbers, require_contents=require_contents)
-                elif source_ext == ".epub":
-                    pdf_arguments["page_numbers"] = page_numbers
-            success, error = convert_document(
-                input_file, staged, format_enhance, stop_event, target_format=target, source_type=source_ext,
-                **pdf_arguments, **extra,
-            )
+        context = ConversionContext(
+            source=source, staged=staged, source_type=source_ext, target=target,
+            stop_event=stop_event, image_settings=image_settings, video_settings=video_settings,
+            format_enhance=format_enhance, add_toc=add_toc, page_numbers=page_numbers,
+            require_contents=require_contents, extra=MappingProxyType(extra),
+        )
+        success, detail = strategy.convert(context)
 
         check_cancelled(stop_event)
         if not success:
-            raise RuntimeError(error or "转换引擎未返回错误详情。")
+            raise RuntimeError(detail or "转换引擎未返回错误详情。")
+        if detail and on_notice is not None:
+            on_notice(detail)
         if staged.is_file():
             if staged.stat().st_size == 0 and target != ".txt":
                 raise RuntimeError("转换引擎生成了空文件。")

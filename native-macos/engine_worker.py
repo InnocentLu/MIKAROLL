@@ -7,7 +7,8 @@ import signal
 import sys
 from threading import Event
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+if not getattr(sys, "frozen", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from engines.detection import detect_format
 from engines.advanced import controls
@@ -60,6 +61,9 @@ def scan(request, stop):
                 continue
             detected = detect_format(path)
             choices = target_formats(detected.extension)
+            if getattr(sys, "frozen", False) and sys.platform == "darwin" and detected.extension == ".pdf":
+                # The Apple Silicon beta excludes the OpenCV-based PDF-to-Word module.
+                choices = tuple(choice for choice in choices if choice != ".docx")
         except (OSError, RuntimeError, ValueError):
             warnings["unreadable"] += 1
             continue
@@ -109,9 +113,13 @@ def convert(request, stop):
         return dict(output=str(result), detail=detail)
     extras = PdfOptions(contents=request.get("contents") is True,
                         page_numbers=request.get("pageNumbers") is True) if target == ".pdf" else None
-    result = convert_file(source, target, folder, pdf_options=extras, stop_event=stop,
+    notices = []
+    result = convert_file(source, target, folder, pdf_options=extras, stop_event=stop, on_notice=notices.append,
                           advanced=request.get("advanced"), expected_source=request.get("source"))
-    return dict(output=str(result))
+    reply = dict(output=str(result))
+    if notices:
+        reply["detail"] = " ".join(notices)
+    return reply
 
 
 def main():
@@ -124,7 +132,11 @@ def main():
     signal.signal(signal.SIGINT, terminate)
     try:
         request = json.load(sys.stdin)
-        action = {"scan": scan, "convert": convert}[request["operation"]]
+        if request["operation"] == "pdf":
+            from pdf_actions import pdf_action
+            action = pdf_action
+        else:
+            action = {"scan": scan, "convert": convert}[request["operation"]]
         with redirect_stdout(sys.stderr):
             result = action(request, stop)
     except ConversionCancelled:

@@ -1,11 +1,13 @@
 from pathlib import Path
+import sys
+import tempfile
 from contextlib import contextmanager
 from xml.etree import ElementTree
 
 from PIL import Image, ImageOps, ImageSequence
 
 from engines.settings import ImageSettings
-from utils.helpers import check_cancelled
+from utils.helpers import check_cancelled, require_command_success, run_command
 
 
 def _register_codecs(source, target):
@@ -66,6 +68,31 @@ def _open_source(path, source):
             yield image
 
 
+def _system_heic(source, dest, source_type, settings, stop_event):
+    """Use ImageIO via sips in the macOS bundle without shipping an x265 wheel."""
+    with tempfile.TemporaryDirectory() as directory:
+        if source_type in {".heic", ".heif"}:
+            decoded = Path(directory) / "decoded.png"
+            require_command_success(run_command(
+                ["/usr/bin/sips", "-s", "format", "png", str(source), "--out", str(decoded)], stop_event
+            ), "HEIC")
+            source, source_type = decoded, ".png"
+        if dest.suffix.lower() != ".heic":
+            return convert_image(source, dest, stop_event, source_type=source_type, settings=settings)
+        with _open_source(source, source_type) as image:
+            if getattr(image, "n_frames", 1) > 1:
+                raise ValueError("系统 HEIC 导出只支持静态图片。")
+            prepared = Path(directory) / "prepared.png"
+            _prepare_frame(image, ".heic", settings).save(prepared)
+        require_command_success(run_command([
+            "/usr/bin/sips", "-s", "format", "heic", "-s", "formatOptions", str(settings.quality),
+            str(prepared), "--out", str(dest),
+        ], stop_event), "HEIC")
+        if not dest.is_file() or not dest.stat().st_size:
+            raise ValueError("系统未生成 HEIC 图片。")
+        return True, None
+
+
 def convert_image(input_path, output_path, stop_event=None, *, source_type=None, settings=None):
     try:
         input_path, output_path = Path(input_path), Path(output_path)
@@ -74,6 +101,9 @@ def convert_image(input_path, output_path, stop_event=None, *, source_type=None,
             raise ValueError("输出路径与源文件相同。")
         source_type = source_type or input_path.suffix.lower()
         settings = settings or ImageSettings()
+        if (sys.platform == "darwin" and getattr(sys, "frozen", False)
+                and {source_type, target} & {".heic", ".heif"}):
+            return _system_heic(input_path, output_path, source_type, settings, stop_event)
         _register_codecs(source_type, target)
         check_cancelled(stop_event)
 
